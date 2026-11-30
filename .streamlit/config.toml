@@ -1,0 +1,13 @@
+[theme]
+base = "light"
+primaryColor = "#1F3A68"            # VigyanShaala navy
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F3F5F9"
+textColor = "#16233A"
+font = "sans serif"
+
+[client]
+toolbarMode = "minimal"             # hide developer menu and Deploy button
+
+[browser]
+gatherUsageStats = false

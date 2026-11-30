@@ -20,7 +20,10 @@ Prompts live in a separate GitHub repo: [VigyanShaala-Tech/prompt_manger](https:
 
 | File | What it does |
 |---|---|
-| `app.py` | The Streamlit app: list, edit, create, view history, restore prompts |
+| `app.py` | The Streamlit app: sign in, list, edit, create, view history, restore prompts |
+| `auth.py` | Creates logins (`python auth.py`) and checks passwords. Passwords are stored only as hashes |
+| `assets/mark.png` | VigyanShaala logo used in the app |
+| `.streamlit/config.toml` | Theme (VigyanShaala navy) and hides the developer menu |
 | `prompt_client.py` | Copy into each AI app; `get_prompt("app/file.txt")` returns the live prompt |
 | `requirements.txt` | Python packages |
 | `.streamlit/secrets.toml.example` | Template for the settings file (token, repo, branch) |
@@ -38,7 +41,12 @@ Prompts live in a separate GitHub repo: [VigyanShaala-Tech/prompt_manger](https:
    - An org admin may need to approve it.
 3. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and paste in your token.
    This file is in `.gitignore`. Never commit it.
-4. Start the app:
+4. Create a login for each person:
+   ```
+   python auth.py
+   ```
+   It asks for a username, name, email and password, then prints a `[users.<name>]` block. Paste that block into `secrets.toml`.
+5. Start the app:
    ```
    streamlit run app.py
    ```
@@ -46,6 +54,9 @@ Prompts live in a separate GitHub repo: [VigyanShaala-Tech/prompt_manger](https:
 
 ## Using the app
 
+- **Sign in** with the username and password an admin gave you. Five wrong tries lock that username for 5 minutes. Refreshing the page signs you out.
+- **Who changed what:** each save is recorded on GitHub under the signed-in person's name, so History shows who made every change.
+- **Remove someone's access:** delete their `[users.<name>]` block from the secrets.
 - **Edit:** pick a prompt in the sidebar, change the text, say what changed, and click **Save to GitHub**.
 - **New prompt:** in the sidebar, pick the app folder (or "+ New folder"), type a file name like `jd_analysis.txt`, and click **Create**.
 - **History:** pick an older version to see what's different, then click **Restore this version** to roll back.
