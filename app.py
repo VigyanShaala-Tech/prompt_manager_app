@@ -1,4 +1,8 @@
-"""Prompt Manager: edit AI prompts stored in a GitHub repo. Every save is a commit."""
+"""Prompt Manager: edit AI prompts stored in a GitHub repo. Every save is a commit.
+
+Journey: Home (all apps) -> App (its prompts) -> Prompt (edit + history).
+Repo layout behind the scenes: <app>/<prompt>.txt, e.g. slotwise/jd_analysis.txt
+"""
 import base64
 import difflib
 import html
@@ -15,7 +19,6 @@ from auth import verify_password
 
 API = "https://api.github.com"
 PROMPT_EXT = (".txt", ".md")
-NEW_FOLDER = "+ New folder"
 MAX_FAILS, LOCK_SECONDS = 5, 300
 MARK = Image.open(Path(__file__).parent / "assets" / "mark.png")
 
@@ -29,16 +32,20 @@ html, body, [data-testid="stAppViewContainer"], [data-testid="stSidebar"], texta
 }
 pre, code { font-family: 'JetBrains Mono', monospace !important; font-size: .85rem !important; }
 ::selection { background: #FBE7A1; color: #16233A; }
-.block-container { padding-top: 2.25rem; max-width: 1080px; }
+.block-container { padding-top: 2rem; max-width: 980px; }
 [data-testid="stSidebar"] { border-right: 1px solid #E3E8F0; }
 h1, h2, h3 { color: #16233A; letter-spacing: -0.02em; }
-.pm-title { font-size: 1.6rem; font-weight: 700; margin: 0 0 .25rem; letter-spacing: -0.02em; }
-.pm-title span { color: #8796AD; font-weight: 500; }
-.pm-meta { color: #55657E; font-size: .9rem; margin-bottom: 1rem; }
-.pm-meta b { color: #16233A; font-weight: 600; }
-.pm-dirty { color: #8A5A00; font-size: .875rem; font-weight: 600; }
+.pm-title { font-size: 1.75rem; font-weight: 700; margin: .25rem 0 .2rem; color: #16233A; letter-spacing: -0.02em; }
+.pm-lead { color: #55657E; font-size: 1rem; margin-bottom: 1.25rem; max-width: 62ch; }
+.pm-meta { color: #55657E; font-size: .9rem; }
+.pm-meta b { color: #16233A; }
+.pm-row-title { font-weight: 700; font-size: 1.05rem; color: #16233A; }
+.pm-dirty { color: #8A5A00; font-size: .875rem; font-weight: 700; }
 .pm-brand { font-weight: 700; font-size: 1.05rem; line-height: 1.2; color: #16233A; }
 .pm-sub { color: #55657E; font-size: .8rem; }
+.pm-step { display: flex; gap: .75rem; margin: .6rem 0; color: #16233A; }
+.pm-step b.n { flex: none; width: 1.6rem; height: 1.6rem; border-radius: 50%; background: #1F3A68; color: #fff;
+  display: inline-flex; align-items: center; justify-content: center; font-size: .85rem; }
 textarea { line-height: 1.6 !important; font-size: .975rem !important; }
 :focus-visible { outline: 2px solid #1F3A68 !important; outline-offset: 2px; }
 </style>
@@ -129,17 +136,25 @@ def gh(method, path, **kw):
     return r.json()
 
 
+# Reads are cached for 60s to keep pages fast; every write clears the cache.
+@st.cache_data(ttl=60, show_spinner=False)
 def list_prompts():
     tree = gh("GET", f"/git/trees/{BRANCH}", params={"recursive": 1})["tree"]
     return sorted(
         t["path"] for t in tree
-        if t["type"] == "blob" and "/" in t["path"] and t["path"].endswith(PROMPT_EXT)
+        if t["type"] == "blob" and t["path"].count("/") == 1 and t["path"].endswith(PROMPT_EXT)
     )
 
 
+@st.cache_data(ttl=60, show_spinner=False)
 def read(path, ref=None):
     d = gh("GET", f"/contents/{path}", params={"ref": ref or BRANCH})
     return base64.b64decode(d["content"]).decode("utf-8"), d["sha"]
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def history(path):
+    return gh("GET", "/commits", params={"path": path, "sha": BRANCH, "per_page": 30})
 
 
 def write(path, text, message, sha=None):
@@ -151,11 +166,21 @@ def write(path, text, message, sha=None):
     }
     if sha:
         body["sha"] = sha  # GitHub rejects the save (409) if the file changed since we read it
-    gh("PUT", f"/contents/{path}", json=body)
+    try:
+        gh("PUT", f"/contents/{path}", json=body)
+    finally:
+        st.cache_data.clear()
 
 
-def history(path):
-    return gh("GET", "/commits", params={"path": path, "sha": BRANCH, "per_page": 30})
+# ---------- Helpers ----------
+def slug(name):
+    return re.sub(r"[^a-z0-9]+", "_", name.strip().lower()).strip("_")
+
+
+def nice(name):
+    """slotwise -> Slotwise, jd_analysis.txt -> Jd analysis"""
+    text = name.rsplit("/", 1)[-1].rsplit(".", 1)[0].replace("_", " ").replace("-", " ")
+    return text[:1].upper() + text[1:]
 
 
 def ago(iso):
@@ -167,27 +192,79 @@ def ago(iso):
     return "just now"
 
 
+def changed_line(path):
+    commits = history(path)
+    if not commits:
+        return "No changes yet"
+    c = commits[0]["commit"]["author"]
+    return f"Changed {ago(c['date'])} by <b>{html.escape(c['name'])}</b>"
+
+
+def esc(s):
+    return html.escape(s)
+
+
+def title(text, lead=None):
+    st.markdown(f'<div class="pm-title">{esc(text)}</div>', unsafe_allow_html=True)
+    if lead:
+        st.markdown(f'<div class="pm-lead">{lead}</div>', unsafe_allow_html=True)
+
+
+def go(view, app=None, prompt=None):
+    st.session_state.update(view=view, app=app, prompt=prompt)
+
+
 def flash(kind, msg):
     st.session_state["flash"] = (kind, msg)
 
 
-def save(path, text, message, sha):
+# Save/restore run as button callbacks: they finish before the page redraws, so no st.rerun() is needed.
+def save_prompt(path, sha, text_key, msg_key):
+    text = st.session_state[text_key]
+    message = st.session_state.get(msg_key, "").strip() or f"Update {nice(path)}"
     try:
         write(path, text, message, sha)
-        flash("success", "Saved. AI apps start using it within 5 minutes.")
+        flash("success", f"Saved. {nice(path.split('/')[0])} starts using it within 5 minutes.")
     except GitHubError as e:
         if e.status in (409, 422):
-            flash("error", "Someone else saved this prompt while you were editing. Copy your text, reload the page, and save again.")
+            st.session_state["lost_draft"] = text
+            flash("error", "Someone else saved this prompt while you were editing, so your change wasn't saved. "
+                           "Their version is shown now; your text is kept below so you can re-apply it.")
         else:
             flash("error", f"Couldn't save. {e}")
-    st.rerun()
 
 
-def go_to(path):
-    st.session_state["goto"] = path
+def restore_prompt(path, text, message, sha):
+    try:
+        write(path, text, message, sha)
+        flash("success", "Restored. This version is live again within 5 minutes.")
+    except GitHubError as e:
+        flash("error", f"Couldn't restore. {e}")
 
 
-# ---------- Load prompts ----------
+def check_name(label, name, max_len=40):
+    if not name.strip():
+        return f"Please enter the {label}."
+    if len(name) > max_len:
+        return f"{label.capitalize()} is too long (max {max_len} characters)."
+    if not slug(name):
+        return f"{label.capitalize()} needs at least one letter or number."
+    return None
+
+
+def developer_box(app, path=None):
+    with st.expander("For developers: connect this to the AI app"):
+        st.markdown("1. Copy `prompt_client.py` from the "
+                    "[prompt_manager_app](https://github.com/VigyanShaala-Tech/prompt_manager_app) repo into the app.")
+        st.markdown("2. Set these environment variables:")
+        st.code(f"GITHUB_TOKEN=<read-only token for {REPO}>\nPROMPTS_REPO={REPO}\nPROMPTS_BRANCH={BRANCH}", language="bash")
+        st.markdown("3. Load the prompt where you call the AI:")
+        target = path or f"{app}/<prompt>.txt"
+        st.code(f'from prompt_client import get_prompt\n\nsystem_prompt = get_prompt("{target}")', language="python")
+        st.caption("Saved changes reach the app within 5 minutes. No redeploy needed.")
+
+
+# ---------- Load data ----------
 try:
     prompts = list_prompts()
 except GitHubError as e:
@@ -199,11 +276,14 @@ except GitHubError as e:
         st.error(str(e))
     st.stop()
 
-folders = sorted({p.rsplit("/", 1)[0] for p in prompts})
+apps = {}
+for p in prompts:
+    apps.setdefault(p.split("/")[0], []).append(p)
 
-if "goto" in st.session_state:
-    app_name, _, file_name = st.session_state.pop("goto").rpartition("/")
-    st.session_state["app_sel"], st.session_state["file_sel"] = app_name, file_name
+st.session_state.setdefault("view", "home")
+view, cur_app, cur_prompt = st.session_state["view"], st.session_state.get("app"), st.session_state.get("prompt")
+if (view in ("app", "new_prompt") and cur_app not in apps) or (view == "prompt" and cur_prompt not in prompts):
+    view = "home"
 
 # ---------- Sidebar ----------
 with st.sidebar:
@@ -212,47 +292,15 @@ with st.sidebar:
     brand.markdown('<div class="pm-brand">Prompt Manager</div><div class="pm-sub">VigyanShaala AI apps</div>',
                    unsafe_allow_html=True)
     st.write("")
-
-    path = None
-    if folders:
-        if st.session_state.get("app_sel") not in folders:
-            st.session_state["app_sel"] = folders[0]
-        app_sel = st.selectbox("App", folders, key="app_sel")
-        files = [p.rsplit("/", 1)[1] for p in prompts if p.rsplit("/", 1)[0] == app_sel]
-        if st.session_state.get("file_sel") not in files:
-            st.session_state["file_sel"] = files[0]
-        file_sel = st.radio("Prompt", files, key="file_sel")
-        path = f"{app_sel}/{file_sel}"
-
-    st.divider()
-    with st.expander("New prompt", expanded=not prompts):
-        with st.form("new_prompt", clear_on_submit=True):
-            folder_pick = st.selectbox("App folder", folders + [NEW_FOLDER])
-            new_folder = st.text_input("New folder name", placeholder="curie",
-                                       help='Only needed if you picked "+ New folder".')
-            file_name = st.text_input("File name", placeholder="career_coach.txt")
-            if st.form_submit_button("Create prompt", use_container_width=True):
-                app_name = new_folder.strip() if folder_pick == NEW_FOLDER else folder_pick
-                file_name = file_name.strip()
-                new_path = f"{app_name}/{file_name}"
-                if folder_pick == NEW_FOLDER and not re.fullmatch(r"[a-z0-9_-]+", app_name):
-                    st.error("Folder name: lowercase letters, numbers, - and _ only.")
-                elif not re.fullmatch(r"[a-z0-9_-]+\.(txt|md)", file_name):
-                    st.error("File name: lowercase letters, numbers, - and _, ending in .txt or .md.")
-                elif new_path in prompts:
-                    st.error("That prompt already exists.")
-                else:
-                    try:
-                        write(new_path, "Write your prompt here.\n", f"Add {new_path}")
-                        go_to(new_path)
-                        flash("success", "Prompt created. Replace the placeholder text and save.")
-                        st.rerun()
-                    except GitHubError as e:
-                        st.error(f"Couldn't create it. {e}")
-
+    st.button("All apps", on_click=go, args=("home",), use_container_width=True,
+              type="primary" if view == "home" else "secondary")
+    for a in apps:
+        st.button(nice(a), key=f"nav-{a}", on_click=go, args=("app", a), use_container_width=True,
+                  type="primary" if cur_app == a and view in ("app", "prompt", "new_prompt") else "secondary")
+    st.button("Add app", on_click=go, args=("new_app",), use_container_width=True,
+              type="primary" if view == "new_app" else "secondary")
     st.divider()
     st.caption(f"Signed in as **{ME['name']}**")
-    st.caption(f"Repo `{REPO}` · `{BRANCH}`")
     if st.button("Sign out", use_container_width=True):
         st.session_state.clear()
         st.rerun()
@@ -262,64 +310,150 @@ if "flash" in st.session_state:
     kind, msg = st.session_state.pop("flash")
     getattr(st, kind)(msg)
 
-if not path:
-    st.markdown('<div class="pm-title">No prompts yet</div>', unsafe_allow_html=True)
-    st.write("Create the first one under **New prompt** in the sidebar. Pick a folder for the app "
-             "(for example `slotwise`) and a file name (for example `jd_analysis.txt`).")
-    st.stop()
+if view == "home":
+    head, action = st.columns([4, 1])
+    with head:
+        title("Your AI apps", "Each app has its own prompts. Open an app to read or change them. "
+                              "Changes go live in that app within 5 minutes.")
+    action.write("")
+    action.button("Add app", type="primary", on_click=go, args=("new_app",), use_container_width=True, key="home-add")
 
-current, sha = read(path)
-commits = history(path)
-last = commits[0]["commit"] if commits else None
+    if not apps:
+        st.markdown("**Get started in three steps**")
+        for n, step in enumerate([
+            "Add an app, e.g. <b>Slotwise</b>, and write its first prompt.",
+            "Edit prompts any time and click <b>Save</b>. Every version is kept.",
+            "A developer connects the app once (instructions are on each app's page).",
+        ], 1):
+            st.markdown(f'<div class="pm-step"><b class="n">{n}</b><span>{step}</span></div>', unsafe_allow_html=True)
+    for a, paths in apps.items():
+        with st.container(border=True):
+            info, btn = st.columns([5, 1])
+            count = f"{len(paths)} prompt{'s' if len(paths) != 1 else ''}"
+            info.markdown(f'<div class="pm-row-title">{esc(nice(a))}</div>'
+                          f'<div class="pm-meta">{count} · {changed_line(a)}</div>', unsafe_allow_html=True)
+            btn.button("Open", key=f"open-{a}", on_click=go, args=("app", a), use_container_width=True)
 
-app_name, file_name = path.rsplit("/", 1)
-st.markdown(f'<div class="pm-title"><span>{html.escape(app_name)} /</span> {html.escape(file_name)}</div>',
+elif view == "app":
+    st.button("Back to all apps", on_click=go, args=("home",))
+    head, action = st.columns([4, 1])
+    with head:
+        title(nice(cur_app), f"Prompts used by the {esc(nice(cur_app))} app. Open one to edit it.")
+    action.write("")
+    action.button("Add prompt", type="primary", on_click=go, args=("new_prompt", cur_app),
+                  use_container_width=True)
+    for p in apps[cur_app]:
+        with st.container(border=True):
+            info, btn = st.columns([5, 1])
+            info.markdown(f'<div class="pm-row-title">{esc(nice(p))}</div>'
+                          f'<div class="pm-meta">{changed_line(p)}</div>', unsafe_allow_html=True)
+            btn.button("Open", key=f"open-{p}", on_click=go, args=("prompt", cur_app, p), use_container_width=True)
+    developer_box(cur_app)
+
+elif view == "prompt":
+    app_name = cur_prompt.split("/")[0]
+    st.button(f"Back to {nice(app_name)}", on_click=go, args=("app", app_name))
+    current, sha = read(cur_prompt)
+    commits = history(cur_prompt)
+    title(nice(cur_prompt), f"{esc(nice(app_name))} · Live · {changed_line(cur_prompt)}")
+
+    edit_tab, history_tab = st.tabs(["Edit", f"History ({len(commits)} version{'s' if len(commits) != 1 else ''})"])
+
+    with edit_tab:
+        edited = st.text_area("Prompt text", current, height=400, key=f"edit-{cur_prompt}-{sha}",
+                              help="This is the exact text the AI receives as its instructions.")
+        dirty = edited != current
+        words = len(edited.split())
+        st.markdown(
+            f'<span class="pm-dirty">Unsaved changes</span> · <span class="pm-sub">{words} words</span>' if dirty
+            else f'<span class="pm-sub">No changes · {words} words</span>',
             unsafe_allow_html=True)
-if last:
-    st.markdown(
-        f'<div class="pm-meta">Live · changed {ago(last["author"]["date"])} by <b>{html.escape(last["author"]["name"])}</b>'
-        f' · “{html.escape(last["message"].splitlines()[0])}”</div>',
-        unsafe_allow_html=True)
+        message = st.text_input("What did you change, and why?", placeholder="e.g. Ask for a score out of 100",
+                                key=f"msg-{cur_prompt}-{sha}", help="Shown in History so the team knows why it changed.")
+        st.button("Save changes", type="primary", disabled=not dirty, on_click=save_prompt,
+                  args=(cur_prompt, sha, f"edit-{cur_prompt}-{sha}", f"msg-{cur_prompt}-{sha}"))
+        if st.session_state.get("lost_draft"):
+            with st.expander("Your unsaved text (copy it, then paste it above and save again)", expanded=True):
+                st.code(st.session_state.pop("lost_draft"), language=None)
 
-edit_tab, history_tab = st.tabs(["Edit", f"History ({len(commits)})"])
-
-with edit_tab:
-    edited = st.text_area("Prompt text", current, height=420, key=f"edit-{path}-{sha}")
-    dirty = edited != current
-    words = len(edited.split())
-    st.markdown(
-        f'<span class="pm-dirty">Unsaved changes</span> · <span class="pm-sub">{words} words</span>' if dirty
-        else f'<span class="pm-sub">No changes · {words} words</span>',
-        unsafe_allow_html=True)
-    message = st.text_input("What did you change?", placeholder="e.g. Ask for a score out of 100",
-                            key=f"msg-{path}-{sha}", help="Shows in History so others know why it changed.")
-    if st.button("Save to GitHub", type="primary", disabled=not dirty):
-        save(path, edited, message.strip() or f"Update {path}", sha)
-
-    with st.expander("Use this prompt in an AI app"):
-        st.code(f'from prompt_client import get_prompt\n\nsystem_prompt = get_prompt("{path}")', language="python")
-        st.caption("Apps pick up a saved change within 5 minutes. No redeploy needed.")
-
-with history_tab:
-    if not commits:
-        st.info("No history yet.")
-    else:
+    with history_tab:
         def label(c):
-            date = c["commit"]["author"]["date"][:16].replace("T", " ")
-            title = c["commit"]["message"].splitlines()[0]
-            return f'{date} · {c["commit"]["author"]["name"]} · {title}'
+            a = c["commit"]["author"]
+            return (f'{a["date"][:16].replace("T", " ")} · {a["name"]} · '
+                    f'{c["commit"]["message"].splitlines()[0]} ({c["sha"][:7]})')
 
-        pick = st.selectbox("Version", commits, format_func=label)
+        labels = [label(c) for c in commits]  # plain strings: unique thanks to the short commit id
+        pick = commits[labels.index(st.selectbox("Pick a version", labels))]
         if pick["sha"] == commits[0]["sha"]:
             st.caption("This is the live version.")
             st.code(current, language=None)
         else:
-            old, _ = read(path, pick["sha"])
+            old, _ = read(cur_prompt, pick["sha"])
             diff = "\n".join(difflib.unified_diff(
                 current.splitlines(), old.splitlines(), "live", "this version", lineterm=""))
-            st.markdown("**What changes if you restore this version.** Lines with `-` are removed from the live prompt and lines with `+` are added.")
+            st.markdown("**What changes if you restore this version.** Lines starting with `-` are removed "
+                        "from the live prompt, and lines starting with `+` are added back.")
             st.code(diff or "No differences.", language="diff")
             with st.expander("Full text of this version"):
                 st.code(old, language=None)
-            if st.button("Restore this version", type="primary"):
-                save(path, old, f"Restore {path} to version from {label(pick)[:16]}", sha)
+            st.button("Restore this version", type="primary", on_click=restore_prompt,
+                      args=(cur_prompt, old, f"Restore {nice(cur_prompt)} to version from {label(pick)[:16]}", sha))
+
+    developer_box(app_name, cur_prompt)
+
+elif view == "new_app":
+    st.button("Back to all apps", on_click=go, args=("home",))
+    title("Add an app", "An app is one of our AI products, like Slotwise or Curie. "
+                        "Give it a name and write its first prompt. You can add more prompts later.")
+    with st.form("new_app"):
+        app_label = st.text_input("App name", placeholder="Curie")
+        prompt_label = st.text_input("First prompt name", placeholder="Career coach",
+                                     help="A short name for what this prompt does.")
+        text = st.text_area("Prompt text", height=260,
+                            placeholder="You are a friendly career coach for students. ...",
+                            help="The instructions the AI follows. You can change this any time.")
+        submitted = st.form_submit_button("Create app", type="primary")
+    if submitted:
+        err = check_name("app name", app_label) or check_name("prompt name", prompt_label, 60)
+        new_path = f"{slug(app_label)}/{slug(prompt_label)}.txt"
+        if not err and slug(app_label) in apps:
+            err = f"An app called {nice(slug(app_label))} already exists. Open it from the sidebar to add prompts."
+        if not err and not text.strip():
+            err = "Please write the prompt text."
+        if err:
+            st.error(err)
+        else:
+            try:
+                write(new_path, text.strip() + "\n", f"Add app {app_label.strip()} with prompt {prompt_label.strip()}")
+                go("prompt", slug(app_label), new_path)
+                flash("success", f"{app_label.strip()} created. Share the developer steps below with whoever builds the app.")
+                st.rerun()
+            except GitHubError as e:
+                st.error(f"Couldn't create the app. {e}")
+
+elif view == "new_prompt":
+    st.button(f"Back to {nice(cur_app)}", on_click=go, args=("app", cur_app))
+    title(f"Add a prompt to {nice(cur_app)}", "Give the prompt a short name and write what the AI should do.")
+    with st.form("new_prompt"):
+        prompt_label = st.text_input("Prompt name", placeholder="Interview questions",
+                                     help="A short name for what this prompt does.")
+        text = st.text_area("Prompt text", height=260, placeholder="You are an interviewer. ...",
+                            help="The instructions the AI follows. You can change this any time.")
+        submitted = st.form_submit_button("Create prompt", type="primary")
+    if submitted:
+        err = check_name("prompt name", prompt_label, 60)
+        new_path = f"{cur_app}/{slug(prompt_label)}.txt"
+        if not err and new_path in prompts:
+            err = f"{nice(cur_app)} already has a prompt called {nice(new_path)}."
+        if not err and not text.strip():
+            err = "Please write the prompt text."
+        if err:
+            st.error(err)
+        else:
+            try:
+                write(new_path, text.strip() + "\n", f"Add prompt {prompt_label.strip()} to {nice(cur_app)}")
+                go("prompt", cur_app, new_path)
+                flash("success", f"Prompt created. A developer can load it with get_prompt(\"{new_path}\").")
+                st.rerun()
+            except GitHubError as e:
+                st.error(f"Couldn't create the prompt. {e}")

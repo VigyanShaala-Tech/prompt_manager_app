@@ -57,8 +57,12 @@ Prompts live in a separate GitHub repo: [VigyanShaala-Tech/prompt_manger](https:
 - **Sign in** with the username and password an admin gave you. Five wrong tries lock that username for 5 minutes. Refreshing the page signs you out.
 - **Who changed what:** each save is recorded on GitHub under the signed-in person's name, so History shows who made every change.
 - **Remove someone's access:** delete their `[users.<name>]` block from the secrets.
-- **Edit:** pick a prompt in the sidebar, change the text, say what changed, and click **Save to GitHub**.
-- **New prompt:** in the sidebar, pick the app folder (or "+ New folder"), type a file name like `jd_analysis.txt`, and click **Create**.
+- **Home** lists every AI app (Slotwise, Curie, ...). Click **Open** on an app to see its prompts.
+- **Add app:** give the app a name (e.g. "Curie"), name its first prompt (e.g. "Career coach") and write the text.
+- **Add prompt:** on an app's page, click **Add prompt**, then name it and write the text.
+- **Edit:** open a prompt, change the text, say what changed and why, and click **Save changes**.
+- **For developers:** every app and prompt page has a "connect this to the AI app" section with the exact `get_prompt(...)` line.
+- Behind the scenes, names become files: "Curie" + "Career coach" is stored as `curie/career_coach.txt`.
 - **History:** pick an older version to see what's different, then click **Restore this version** to roll back.
 - If two people edit the same prompt at once, the second save is blocked instead of overwriting the first.
 
@@ -79,6 +83,29 @@ Prompts live in a separate GitHub repo: [VigyanShaala-Tech/prompt_manger](https:
    ```
 
 Each running copy of the app downloads a prompt at most once every 5 minutes, however many users it has. If GitHub is down, it keeps using the last prompt it got. Run `python prompt_client.py` to self-test this behaviour.
+
+## Demo AI app: Resume Checker
+
+`examples/resume_checker.py` is a small AI app that loads `slotwise/jd_analysis.txt` with `get_prompt()` and sends it to the AI with a resume and job description. Use it to see a prompt change reach a real app.
+
+```
+pip install -r examples/requirements.txt
+streamlit run examples/resume_checker.py --server.port 8520
+```
+
+Add `OPENAI_API_KEY` to `.streamlit/secrets.toml`, above any `[users.` section. An OpenAI key (`sk-...`) or an OpenRouter key (`sk-or-...`) both work.
+
+## End-to-end tests
+
+`tests/test_e2e.py` drives the real app and checks the real prompts repo. It runs on a throwaway branch that is deleted afterwards, so live prompts are never touched.
+
+```
+pip install pytest
+$env:E2E_LLM_KEY = "sk-..."    # optional, enables the 2 real-AI tests
+python -m pytest tests -v
+```
+
+It covers: login (wrong password, lockout, success), Add app (validation, file format, author, duplicates), Add prompt, edit and save (exact text, Unicode), blocking a save when someone else saved first, restore, the AI app getting exactly the saved text, the 5-minute refresh, still working when GitHub is down, and the real AI following the prompt (including changing behaviour when the prompt changes).
 
 ## Deploy (optional)
 
