@@ -1,3 +1,0 @@
--r ../requirements.txt
-openai>=1.30
-pypdf>=4.0

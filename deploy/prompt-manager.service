@@ -1,0 +1,17 @@
+# Keeps the Prompt Manager running on port 8506, and restarts it after crashes or reboots.
+# Install:  sudo cp deploy/prompt-manager.service /etc/systemd/system/
+#           sudo systemctl daemon-reload && sudo systemctl enable --now prompt-manager
+[Unit]
+Description=Prompt Manager (Streamlit) on port 8506
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/opt/prompt-manager
+ExecStart=/opt/prompt-manager/.venv/bin/streamlit run app.py --server.port 8506 --server.address 0.0.0.0 --server.headless true
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
