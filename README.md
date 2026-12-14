@@ -107,6 +107,10 @@ python -m pytest tests -v
 
 It covers: login (wrong password, lockout, success), Add app (validation, file format, author, duplicates), Add prompt, edit and save (exact text, Unicode), blocking a save when someone else saved first, restore, the AI app getting exactly the saved text, the 5-minute refresh, still working when GitHub is down, and the real AI following the prompt (including changing behaviour when the prompt changes).
 
-## Deploy (optional)
+## Deploy
+
+**On our EC2 server (Ubuntu, behind the ALB): follow [DEPLOY.md](DEPLOY.md).** It covers every step, from creating the folder to the live URL.
+
+Alternative:
 
 On [Streamlit Community Cloud](https://share.streamlit.io): create a new app from this repo with `app.py` as the main file, then paste the contents of your `secrets.toml` into **Settings → Secrets**.

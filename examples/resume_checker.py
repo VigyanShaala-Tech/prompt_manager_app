@@ -26,7 +26,8 @@ st.set_page_config(page_title="Resume Checker (demo)", layout="wide")
 # prompt_client reads env vars; in this demo they come from secrets.toml
 os.environ.setdefault("GITHUB_TOKEN", st.secrets.get("GITHUB_TOKEN", ""))
 os.environ.setdefault("PROMPTS_REPO", st.secrets.get("GITHUB_REPO", ""))
-os.environ.setdefault("PROMPTS_BRANCH", st.secrets.get("GITHUB_BRANCH", "main"))
+PROD_BRANCH = st.secrets.get("PRODUCTION_BRANCH") or st.secrets.get("GITHUB_BRANCH", "main")
+STAGE_BRANCH = st.secrets.get("STAGING_BRANCH", "staging")
 
 
 def setting(name):
@@ -46,24 +47,31 @@ MODEL = setting("OPENAI_MODEL") or ("openai/gpt-4o-mini" if OPENROUTER else "gpt
 st.title("Resume Checker")
 st.caption("Demo AI app. Its instructions come from the Prompt Manager, not from this code.")
 
+# ---------- Which version of the prompt ----------
+# A real app has this fixed by its PROMPTS_BRANCH setting; the demo lets you switch to compare.
+env = st.radio("Run as", ["Production app", "Staging app"], horizontal=True,
+               help="Production uses only published prompts. Staging also sees saved, unpublished changes.")
+branch = STAGE_BRANCH if env == "Staging app" else PROD_BRANCH
+key = (branch, PROMPT_PATH)
+
 # ---------- Prompt in use ----------
 try:
-    system_prompt = get_prompt(PROMPT_PATH)
+    system_prompt = get_prompt(PROMPT_PATH, branch=branch)
 except Exception as e:
-    st.error(f"Couldn't load the prompt `{PROMPT_PATH}` from GitHub: {e}")
+    st.error(f"Couldn't load the prompt `{PROMPT_PATH}` ({branch}) from GitHub: {e}")
     st.stop()
 
-fetched_at = prompt_client._cache[PROMPT_PATH][1]
+fetched_at = prompt_client._cache[key][1]
 age = int(time.time() - fetched_at)
 next_check = max(prompt_client.TTL - age, 0)
 
 with st.container(border=True):
     left, right = st.columns([4, 1])
-    left.markdown(f"**Prompt in use:** `{PROMPT_PATH}`  \n"
+    left.markdown(f"**Prompt in use:** `{PROMPT_PATH}` · version: **{branch}**  \n"
                   f"Downloaded from GitHub {age} s ago. Checks again for changes in {next_check // 60} min {next_check % 60} s.")
     if right.button("Fetch latest now", use_container_width=True,
                     help="Demo only: skip the 5-minute wait. Real apps just wait."):
-        prompt_client._cache.pop(PROMPT_PATH, None)
+        prompt_client._cache.pop(key, None)
         st.rerun()
     with st.expander("Show the prompt the AI will receive"):
         st.code(system_prompt, language=None)
@@ -109,4 +117,4 @@ if st.button("Check resume", type="primary"):
             st.stop()
     st.subheader("Result")
     st.markdown(reply.choices[0].message.content)
-    st.caption(f"Model: {MODEL} · Prompt: {PROMPT_PATH}")
+    st.caption(f"Model: {MODEL} · Prompt: {PROMPT_PATH} ({branch})")

@@ -46,6 +46,12 @@ h1, h2, h3 { color: #16233A; letter-spacing: -0.02em; }
 .pm-step { display: flex; gap: .75rem; margin: .6rem 0; color: #16233A; }
 .pm-step b.n { flex: none; width: 1.6rem; height: 1.6rem; border-radius: 50%; background: #1F3A68; color: #fff;
   display: inline-flex; align-items: center; justify-content: center; font-size: .85rem; }
+.pm-badge { display: inline-block; padding: .1rem .55rem; border-radius: 999px; font-size: .78rem; font-weight: 700; }
+.pm-live { background: #E3F2E7; color: #1D5E30; }
+.pm-changed { background: #FFF1CC; color: #6E4B00; }
+.pm-new { background: #E4ECFA; color: #1F3A68; }
+.pm-env { background: #FFF1CC; color: #6E4B00; border: 1px solid #F2D27A; border-radius: 8px;
+  padding: .5rem .9rem; font-weight: 700; margin-bottom: 1rem; }
 textarea { line-height: 1.6 !important; font-size: .975rem !important; }
 :focus-visible { outline: 2px solid #1F3A68 !important; outline-offset: 2px; }
 </style>
@@ -55,11 +61,18 @@ textarea { line-height: 1.6 !important; font-size: .975rem !important; }
 try:
     TOKEN = st.secrets["GITHUB_TOKEN"]
     REPO = st.secrets["GITHUB_REPO"]
-    BRANCH = st.secrets.get("GITHUB_BRANCH", "main")
+    # Two versions of every prompt: edits land in STAGE; production apps read PROD; "Publish" copies STAGE -> PROD.
+    PROD = st.secrets.get("PRODUCTION_BRANCH") or st.secrets.get("GITHUB_BRANCH", "main")
+    STAGE = st.secrets.get("STAGING_BRANCH", "staging")
+    ENVIRONMENT = st.secrets.get("ENVIRONMENT", "")  # e.g. "STAGING" on the test copy of this website
     USERS = st.secrets.get("users", {})
 except Exception:
     st.error("Missing settings. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and fill it in.")
     st.stop()
+
+if ENVIRONMENT:
+    st.markdown(f'<div class="pm-env">{html.escape(ENVIRONMENT)} website. For testing new features only; '
+                f'it doesn\'t touch the real prompts.</div>', unsafe_allow_html=True)
 
 
 # ---------- Login ----------
@@ -137,31 +150,45 @@ def gh(method, path, **kw):
 
 
 # Reads are cached for 60s to keep pages fast; every write clears the cache.
+@st.cache_resource(show_spinner=False)
+def ensure_staging_branch(stage, prod):
+    """Create the staging branch from production the first time the app runs."""
+    try:
+        gh("GET", f"/git/ref/heads/{stage}")
+        return
+    except GitHubError as e:
+        if e.status != 404:
+            raise
+    sha = gh("GET", f"/git/ref/heads/{prod}")["object"]["sha"]
+    gh("POST", "/git/refs", json={"ref": f"refs/heads/{stage}", "sha": sha})
+
+
 @st.cache_data(ttl=60, show_spinner=False)
-def list_prompts():
-    tree = gh("GET", f"/git/trees/{BRANCH}", params={"recursive": 1})["tree"]
-    return sorted(
-        t["path"] for t in tree
+def prompt_files(branch):
+    """{path: blob sha} for every prompt on a branch. Same sha on two branches = same text."""
+    tree = gh("GET", f"/git/trees/{branch}", params={"recursive": 1})["tree"]
+    return {
+        t["path"]: t["sha"] for t in tree
         if t["type"] == "blob" and t["path"].count("/") == 1 and t["path"].endswith(PROMPT_EXT)
-    )
+    }
 
 
 @st.cache_data(ttl=60, show_spinner=False)
 def read(path, ref=None):
-    d = gh("GET", f"/contents/{path}", params={"ref": ref or BRANCH})
+    d = gh("GET", f"/contents/{path}", params={"ref": ref or STAGE})
     return base64.b64decode(d["content"]).decode("utf-8"), d["sha"]
 
 
 @st.cache_data(ttl=60, show_spinner=False)
 def history(path):
-    return gh("GET", "/commits", params={"path": path, "sha": BRANCH, "per_page": 30})
+    return gh("GET", "/commits", params={"path": path, "sha": STAGE, "per_page": 30})
 
 
-def write(path, text, message, sha=None):
+def write(path, text, message, sha=None, branch=None):
     body = {
         "message": message,
         "content": base64.b64encode(text.encode("utf-8")).decode(),
-        "branch": BRANCH,
+        "branch": branch or STAGE,
         "author": {"name": ME["name"], "email": ME.get("email") or f"{st.session_state['user']}@prompt-manager.local"},
     }
     if sha:
@@ -224,7 +251,7 @@ def save_prompt(path, sha, text_key, msg_key):
     message = st.session_state.get(msg_key, "").strip() or f"Update {nice(path)}"
     try:
         write(path, text, message, sha)
-        flash("success", f"Saved. {nice(path.split('/')[0])} starts using it within 5 minutes.")
+        flash("success", "Saved to staging. Test it in the staging app, then publish it from the Publish tab.")
     except GitHubError as e:
         if e.status in (409, 422):
             st.session_state["lost_draft"] = text
@@ -237,9 +264,42 @@ def save_prompt(path, sha, text_key, msg_key):
 def restore_prompt(path, text, message, sha):
     try:
         write(path, text, message, sha)
-        flash("success", "Restored. This version is live again within 5 minutes.")
+        flash("success", "Restored in staging. Publish it to make it live.")
     except GitHubError as e:
         flash("error", f"Couldn't restore. {e}")
+
+
+def publish_prompt(path, text, prod_sha):
+    try:
+        write(path, text, f"Publish {nice(path)} ({nice(path.split('/')[0])}) to production", prod_sha, branch=PROD)
+        flash("success", f"Published. Production {nice(path.split('/')[0])} starts using it within 5 minutes.")
+    except GitHubError as e:
+        flash("error", "Production changed while you were looking. Reload the page and publish again."
+              if e.status in (409, 422) else f"Couldn't publish. {e}")
+
+
+def discard_staging(path, prod_text, stage_sha):
+    try:
+        write(path, prod_text, f"Discard staging changes to {nice(path)}", stage_sha)
+        flash("success", "Staging changes discarded. Staging now matches production.")
+    except GitHubError as e:
+        flash("error", f"Couldn't discard. {e}")
+
+
+def status(path):
+    """live = staging matches production; changed = staging has unpublished edits; new = not in production yet."""
+    if path not in prod_files:
+        return "new"
+    return "live" if prod_files[path] == stage_files[path] else "changed"
+
+
+BADGE = {"live": ("pm-live", "Live"), "changed": ("pm-changed", "Not published yet"),
+         "new": ("pm-new", "New, not in production")}
+
+
+def badge(path):
+    css, text = BADGE[status(path)]
+    return f'<span class="pm-badge {css}">{text}</span>'
 
 
 def check_name(label, name, max_len=40):
@@ -256,17 +316,22 @@ def developer_box(app, path=None):
     with st.expander("For developers: connect this to the AI app"):
         st.markdown("1. Copy `prompt_client.py` from the "
                     "[prompt_manager_app](https://github.com/VigyanShaala-Tech/prompt_manager_app) repo into the app.")
-        st.markdown("2. Set these environment variables:")
-        st.code(f"GITHUB_TOKEN=<read-only token for {REPO}>\nPROMPTS_REPO={REPO}\nPROMPTS_BRANCH={BRANCH}", language="bash")
+        st.markdown("2. Set these environment variables. Use `PROMPTS_BRANCH` to pick which version the app reads:")
+        st.code(f"GITHUB_TOKEN=<read-only token for {REPO}>\nPROMPTS_REPO={REPO}\n"
+                f"PROMPTS_BRANCH={STAGE}   # staging copy of the app: sees saved, unpublished changes\n"
+                f"PROMPTS_BRANCH={PROD}      # production app: sees only published prompts", language="bash")
         st.markdown("3. Load the prompt where you call the AI:")
         target = path or f"{app}/<prompt>.txt"
         st.code(f'from prompt_client import get_prompt\n\nsystem_prompt = get_prompt("{target}")', language="python")
-        st.caption("Saved changes reach the app within 5 minutes. No redeploy needed.")
+        st.caption("Saved changes reach the staging app, and published changes reach production, within 5 minutes. "
+                   "No redeploy needed.")
 
 
 # ---------- Load data ----------
 try:
-    prompts = list_prompts()
+    ensure_staging_branch(STAGE, PROD)
+    stage_files, prod_files = prompt_files(STAGE), prompt_files(PROD)
+    prompts = sorted(stage_files)
 except GitHubError as e:
     if e.status == 409:
         st.error("The prompts repo is empty. Add a README on GitHub first, then reload.")
@@ -300,6 +365,9 @@ with st.sidebar:
     st.button("Add app", on_click=go, args=("new_app",), use_container_width=True,
               type="primary" if view == "new_app" else "secondary")
     st.divider()
+    waiting = sum(status(p) != "live" for p in prompts)
+    st.caption(f"{waiting} change{'s' if waiting != 1 else ''} waiting to publish" if waiting
+               else "Everything is published")
     st.caption(f"Signed in as **{ME['name']}**")
     if st.button("Sign out", use_container_width=True):
         st.session_state.clear()
@@ -313,8 +381,9 @@ if "flash" in st.session_state:
 if view == "home":
     head, action = st.columns([4, 1])
     with head:
-        title("Your AI apps", "Each app has its own prompts. Open an app to read or change them. "
-                              "Changes go live in that app within 5 minutes.")
+        title("Your AI apps", "Each app has its own prompts. Edits are saved to <b>staging</b> first so you can "
+                              "test them. When a prompt is ready, <b>publish</b> it and the live app uses it "
+                              "within 5 minutes.")
     action.write("")
     action.button("Add app", type="primary", on_click=go, args=("new_app",), use_container_width=True, key="home-add")
 
@@ -322,16 +391,19 @@ if view == "home":
         st.markdown("**Get started in three steps**")
         for n, step in enumerate([
             "Add an app, e.g. <b>Slotwise</b>, and write its first prompt.",
-            "Edit prompts any time and click <b>Save</b>. Every version is kept.",
-            "A developer connects the app once (instructions are on each app's page).",
+            "Edit and <b>Save</b>: the change goes to staging, where you can test it safely.",
+            "<b>Publish</b> when it's ready: the live app starts using it. Every version is kept.",
         ], 1):
             st.markdown(f'<div class="pm-step"><b class="n">{n}</b><span>{step}</span></div>', unsafe_allow_html=True)
     for a, paths in apps.items():
         with st.container(border=True):
             info, btn = st.columns([5, 1])
             count = f"{len(paths)} prompt{'s' if len(paths) != 1 else ''}"
+            pending = sum(status(p) != "live" for p in paths)
+            flag = (f' · <span class="pm-badge pm-changed">{pending} not published</span>' if pending
+                    else ' · <span class="pm-badge pm-live">All live</span>')
             info.markdown(f'<div class="pm-row-title">{esc(nice(a))}</div>'
-                          f'<div class="pm-meta">{count} · {changed_line(a)}</div>', unsafe_allow_html=True)
+                          f'<div class="pm-meta">{count}{flag} · {changed_line(a)}</div>', unsafe_allow_html=True)
             btn.button("Open", key=f"open-{a}", on_click=go, args=("app", a), use_container_width=True)
 
 elif view == "app":
@@ -346,7 +418,7 @@ elif view == "app":
         with st.container(border=True):
             info, btn = st.columns([5, 1])
             info.markdown(f'<div class="pm-row-title">{esc(nice(p))}</div>'
-                          f'<div class="pm-meta">{changed_line(p)}</div>', unsafe_allow_html=True)
+                          f'<div class="pm-meta">{badge(p)} · {changed_line(p)}</div>', unsafe_allow_html=True)
             btn.button("Open", key=f"open-{p}", on_click=go, args=("prompt", cur_app, p), use_container_width=True)
     developer_box(cur_app)
 
@@ -355,11 +427,42 @@ elif view == "prompt":
     st.button(f"Back to {nice(app_name)}", on_click=go, args=("app", app_name))
     current, sha = read(cur_prompt)
     commits = history(cur_prompt)
-    title(nice(cur_prompt), f"{esc(nice(app_name))} · Live · {changed_line(cur_prompt)}")
+    state = status(cur_prompt)
+    title(nice(cur_prompt), f"{esc(nice(app_name))} · {badge(cur_prompt)} · {changed_line(cur_prompt)}")
 
-    edit_tab, history_tab = st.tabs(["Edit", f"History ({len(commits)} version{'s' if len(commits) != 1 else ''})"])
+    edit_tab, publish_tab, history_tab = st.tabs([
+        "Edit (staging)",
+        "Publish" if state == "live" else "Publish (1 change waiting)",
+        f"History ({len(commits)} version{'s' if len(commits) != 1 else ''})",
+    ])
+
+    with publish_tab:
+        if state == "live":
+            st.success("Production is up to date. The live app uses exactly what you see in staging.")
+        else:
+            if state == "new":
+                prod_text, prod_sha = "", None
+                st.markdown("**This prompt isn't in production yet.** Publishing adds it, so the live app can use it.")
+                st.code(current, language=None)
+            else:
+                prod_text, prod_sha = read(cur_prompt, PROD)
+                st.markdown("**Staging has changes that production doesn't have yet.** Lines starting with `-` "
+                            "are what production uses now; lines starting with `+` replace them when you publish.")
+                st.code("\n".join(difflib.unified_diff(prod_text.splitlines(), current.splitlines(),
+                                                       "production (live)", "staging", lineterm="")),
+                        language="diff")
+            st.caption("Tested it in the staging app? Publishing makes the live app use it within 5 minutes.")
+            pub, disc = st.columns(2)
+            pub.button("Publish to production", type="primary", use_container_width=True,
+                       on_click=publish_prompt, args=(cur_prompt, current, prod_sha))
+            if state == "changed":
+                disc.button("Discard staging changes", use_container_width=True,
+                            help="Throw away the unpublished edits and go back to what production uses.",
+                            on_click=discard_staging, args=(cur_prompt, prod_text, sha))
 
     with edit_tab:
+        st.caption("You're editing the staging version. The live app keeps using the published version "
+                   "until you publish from the Publish tab.")
         edited = st.text_area("Prompt text", current, height=400, key=f"edit-{cur_prompt}-{sha}",
                               help="This is the exact text the AI receives as its instructions.")
         dirty = edited != current
@@ -385,14 +488,15 @@ elif view == "prompt":
         labels = [label(c) for c in commits]  # plain strings: unique thanks to the short commit id
         pick = commits[labels.index(st.selectbox("Pick a version", labels))]
         if pick["sha"] == commits[0]["sha"]:
-            st.caption("This is the live version.")
+            st.caption("This is the current staging version.")
             st.code(current, language=None)
         else:
             old, _ = read(cur_prompt, pick["sha"])
             diff = "\n".join(difflib.unified_diff(
                 current.splitlines(), old.splitlines(), "live", "this version", lineterm=""))
             st.markdown("**What changes if you restore this version.** Lines starting with `-` are removed "
-                        "from the live prompt, and lines starting with `+` are added back.")
+                        "from the current staging text, and lines starting with `+` are added back. "
+                        "Restoring goes to staging; publish afterwards to make it live.")
             st.code(diff or "No differences.", language="diff")
             with st.expander("Full text of this version"):
                 st.code(old, language=None)
@@ -426,7 +530,8 @@ elif view == "new_app":
             try:
                 write(new_path, text.strip() + "\n", f"Add app {app_label.strip()} with prompt {prompt_label.strip()}")
                 go("prompt", slug(app_label), new_path)
-                flash("success", f"{app_label.strip()} created. Share the developer steps below with whoever builds the app.")
+                flash("success", f"{app_label.strip()} created in staging. Test it, then publish it from the Publish tab. "
+                                 "Share the developer steps below with whoever builds the app.")
                 st.rerun()
             except GitHubError as e:
                 st.error(f"Couldn't create the app. {e}")
@@ -453,7 +558,8 @@ elif view == "new_prompt":
             try:
                 write(new_path, text.strip() + "\n", f"Add prompt {prompt_label.strip()} to {nice(cur_app)}")
                 go("prompt", cur_app, new_path)
-                flash("success", f"Prompt created. A developer can load it with get_prompt(\"{new_path}\").")
+                flash("success", f"Prompt created in staging. Publish it when it's ready. "
+                                 f"A developer can load it with get_prompt(\"{new_path}\").")
                 st.rerun()
             except GitHubError as e:
                 st.error(f"Couldn't create the prompt. {e}")
