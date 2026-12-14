@@ -8,25 +8,29 @@ Prompts live in a separate GitHub repo: [VigyanShaala-Tech/prompt_manger](https:
 
 ```
  Prompt Manager App (this repo)    the team edits prompts here
-          │  Save = commit (GitHub API)
+          │  Save    = commit to the "staging" branch, then a signed call to the app's staging copy
+          │  Publish = copy to "main", then a signed call to the live app
           ▼
- Prompts repo (prompt_manger)      stores every prompt + full history
-          │  get_prompt() downloads at most every 5 min
+ Prompts repo (prompt_manger)      every prompt + full history; staging and main branches
+          │  each app downloads its branch at startup and when called
           ▼
- AI apps (Slotwise, Curie, ...)    send the prompt + user data to the LLM
+ AI apps (cover letter, ...)       staging copy reads "staging", live copy reads "main"
 ```
+
+The call to an app is `POST <address>/api/prompts/refresh`, signed with `PROMPTS_REFRESH_SECRET` (headers `X-Prompts-Timestamp` and `X-Prompts-Signature: sha256=HMAC(secret, "<timestamp>.<body>")`). It carries no prompt text; it only tells the app to download its prompts again. Each app's two addresses are set on its page and stored in `<app>/app.json` on `main`.
 
 ## What's in this repo
 
 | File | What it does |
 |---|---|
-| `app.py` | The Streamlit app: sign in, list, edit, create, view history, restore prompts |
+| `app.py` | The Streamlit app: sign in, list, edit, create, publish, view history, restore prompts |
 | `auth.py` | Creates logins (`python auth.py`) and checks passwords. Passwords are stored only as hashes |
 | `assets/mark.png` | VigyanShaala logo used in the app |
 | `.streamlit/config.toml` | Theme (VigyanShaala navy) and hides the developer menu |
-| `prompt_client.py` | Copy into each AI app; `get_prompt("app/file.txt")` returns the live prompt |
+| `prompt_client.py` | Copy into a Python AI app: `get_prompt()`, and `verify_refresh()` for the reload call |
 | `requirements.txt` | Python packages |
-| `.streamlit/secrets.toml.example` | Template for the settings file (token, repo, branch) |
+| `.streamlit/secrets.toml.example` | Template for the settings file (token, repo, branch, signing key) |
+| `DEPLOY.md`, `deploy/` | How to run it on our EC2 server |
 
 ## Run it on your computer
 
@@ -57,55 +61,43 @@ Prompts live in a separate GitHub repo: [VigyanShaala-Tech/prompt_manger](https:
 - **Sign in** with the username and password an admin gave you. Five wrong tries lock that username for 5 minutes. Refreshing the page signs you out.
 - **Who changed what:** each save is recorded on GitHub under the signed-in person's name, so History shows who made every change.
 - **Remove someone's access:** delete their `[users.<name>]` block from the secrets.
-- **Home** lists every AI app (Slotwise, Curie, ...). Click **Open** on an app to see its prompts.
+- **Home** lists every AI app. Click **Open** on an app to see its prompts, listed by group.
 - **Add app:** give the app a name (e.g. "Curie"), name its first prompt (e.g. "Career coach") and write the text.
-- **Add prompt:** on an app's page, click **Add prompt**, then name it and write the text.
-- **Edit:** open a prompt, change the text, say what changed and why, and click **Save changes**.
+- **Add prompt:** on an app's page, click **Add prompt**, name it, optionally give it a group, and write the text.
+- **Edit:** open a prompt, change the text, say what changed and why, and click **Save changes**. It goes to staging, and the staging app reloads.
+- **Publish:** on a prompt's Publish tab, or **Publish all** on the app page. The live app reloads.
+- **App addresses and Re-sync:** on the app page. Set the staging and production addresses once; Re-sync tells an app to reload if it missed a call.
 - **For developers:** every app and prompt page has a "connect this to the AI app" section with the exact `get_prompt(...)` line.
-- Behind the scenes, names become files: "Curie" + "Career coach" is stored as `curie/career_coach.txt`.
-- **History:** pick an older version to see what's different, then click **Restore this version** to roll back.
+- Behind the scenes, names become files: "Curie" + group "Coach" + "Career coach" is stored as `curie/coach/career_coach.md`.
+- **History:** pick an older version to see what's different, then click **Restore this version** (goes to staging) and publish to roll production back.
 - If two people edit the same prompt at once, the second save is blocked instead of overwriting the first.
 
 ## Using prompts in an AI app
 
-1. Copy `prompt_client.py` into the AI app.
-2. Set these environment variables in that app:
-   ```
-   GITHUB_TOKEN=<token with read access to prompt_manger>
-   PROMPTS_REPO=VigyanShaala-Tech/prompt_manger
-   PROMPTS_BRANCH=main
-   ```
-3. Use it where you call the LLM:
-   ```python
-   from prompt_client import get_prompt
-
-   system_prompt = get_prompt("slotwise/jd_analysis.txt")
-   ```
-
-Each running copy of the app downloads a prompt at most once every 5 minutes, however many users it has. If GitHub is down, it keeps using the last prompt it got. Run `python prompt_client.py` to self-test this behaviour.
-
-## Demo AI app: Resume Checker
-
-`examples/resume_checker.py` is a small AI app that loads `slotwise/jd_analysis.txt` with `get_prompt()` and sends it to the AI with a resume and job description. Use it to see a prompt change reach a real app.
+Give each deploy of the app these settings:
 
 ```
-pip install -r examples/requirements.txt
-streamlit run examples/resume_checker.py --server.port 8520
+GITHUB_TOKEN=<read-only token for prompt_manger>
+PROMPTS_REPO=VigyanShaala-Tech/prompt_manger
+PROMPTS_BRANCH=staging        # the staging copy;  main for the live app
+PROMPTS_REFRESH_SECRET=<same value as in the Prompt Manager>
 ```
 
-Add `OPENAI_API_KEY` to `.streamlit/secrets.toml`, above any `[users.` section. An OpenAI key (`sk-...`) or an OpenRouter key (`sk-or-...`) both work.
+- **Web apps** (Next.js, FastAPI, Flask): download the app's prompts at startup, keep them in memory, and add `POST /api/prompts/refresh`, which checks the signature and downloads them again. In Python, `prompt_client.verify_refresh()` checks the signature. Then set the app's two addresses on its page in the Prompt Manager.
+- **Streamlit apps** can't receive that call. Copy `prompt_client.py` and use `get_prompt("cover-letter/grammar/system.md")`; it re-checks every 5 minutes.
+
+If GitHub is down, apps keep using the prompts they have. Run `python prompt_client.py` to self-test the client.
 
 ## End-to-end tests
 
-`tests/test_e2e.py` drives the real app and checks the real prompts repo. It runs on a throwaway branch that is deleted afterwards, so live prompts are never touched.
+`tests/test_e2e.py` drives the real app and checks the real prompts repo. It runs on throwaway branches that are deleted afterwards, so live prompts are never touched.
 
 ```
 pip install pytest
-$env:E2E_LLM_KEY = "sk-..."    # optional, enables the 2 real-AI tests
 python -m pytest tests -v
 ```
 
-It covers: login (wrong password, lockout, success), Add app (validation, file format, author, duplicates), Add prompt, edit and save (exact text, Unicode), blocking a save when someone else saved first, restore, the AI app getting exactly the saved text, the 5-minute refresh, still working when GitHub is down, and the real AI following the prompt (including changing behaviour when the prompt changes).
+It covers: login (wrong password, lockout, success), the staging branch being created, Add app, Add prompt with and without a group, edit and save (exact text, Unicode), publish one prompt and Publish all (one commit), discard, blocking a save when someone else saved first, restore, app addresses, the signed reload call reaching a test app after save, publish and Re-sync, and the Python client (per-branch prompts, 5-minute refresh, GitHub down).
 
 ## Deploy
 

@@ -1,24 +1,28 @@
 """End-to-end tests: Prompt Manager -> prompts repo on GitHub (staging + production) -> AI app.
 
 Runs against the REAL prompts repo, on throwaway branches that are deleted afterwards,
-so the real `main` and `staging` prompts are never touched.
+so the real `main` and `staging` prompts are never touched. A small fake app on 127.0.0.1
+receives the signed "reload your prompts" calls.
 
     pip install pytest
-    $env:E2E_LLM_KEY = "sk-..."          # optional: OpenAI or OpenRouter key for the real-AI tests
     python -m pytest tests -v
 
 Reads GITHUB_TOKEN and GITHUB_REPO from .streamlit/secrets.toml.
 """
 import base64
+import json
 import os
 import re
 import sys
+import threading
 import tomllib
 import uuid
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
 import requests
+import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -34,13 +38,47 @@ STAGE = f"e2e-{RUN}-staging"         # stands in for staging; the app must creat
 HEADERS = {"Authorization": f"Bearer {TOKEN}", "Accept": "application/vnd.github+json"}
 PASSWORD = "e2e-" + uuid.uuid4().hex
 USERS = {"tester": {"name": "E2E Tester", "email": "e2e@prompt-manager.local", "password_hash": hash_password(PASSWORD)}}
-LLM_KEY = os.environ.get("E2E_LLM_KEY", "")
+SECRET = "e2e-" + uuid.uuid4().hex     # PROMPTS_REFRESH_SECRET shared by the Prompt Manager and the fake app
 
 APP = "e2e_curie"                      # what "E2E Curie" becomes
-COACH = f"{APP}/career_coach.txt"       # what "Career Coach" becomes
-INTERVIEW = f"{APP}/interview_questions.txt"
-SLOTWISE = "slotwise/jd_analysis.txt"
-VALID_PATH = re.compile(r"^[a-z0-9_]+/[a-z0-9_]+\.txt$")
+COACH = f"{APP}/career_coach.md"        # what "Career Coach" becomes
+INTERVIEW = f"{APP}/interview_questions.md"
+GRAMMAR = f"{APP}/writing/grammar_check.md"   # "Grammar check" in group "Writing"
+VALID_PATH = re.compile(r"^[a-z0-9_]+/([a-z0-9_]+/)?[a-z0-9_]+\.md$")
+
+
+# ---------- Fake AI app: records every reload call it receives ----------
+CALLS = []          # [{"path", "timestamp", "signature", "body"}]
+REPLY = [200]       # status the fake app answers with; set to 500 to simulate a broken app
+
+
+class FakeApp(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        CALLS.append({"path": self.path, "timestamp": self.headers.get("X-Prompts-Timestamp"),
+                      "signature": self.headers.get("X-Prompts-Signature"), "body": body})
+        self.send_response(REPLY[0])
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+FAKE = HTTPServer(("127.0.0.1", 0), FakeApp)
+threading.Thread(target=FAKE.serve_forever, daemon=True).start()
+FAKE_URL = f"http://127.0.0.1:{FAKE.server_port}"
+
+
+def one_call(expected_path):
+    """Exactly one reload call arrived since the last check, at the right address, correctly signed."""
+    calls = CALLS[:]
+    CALLS.clear()
+    assert len(calls) == 1, calls
+    c = calls[0]
+    assert c["path"] == expected_path, c
+    assert prompt_client.verify_refresh(c["timestamp"], c["signature"], c["body"], SECRET), c
+    assert not prompt_client.verify_refresh(c["timestamp"], c["signature"], c["body"], "wrong-secret")
+    return json.loads(c["body"])
 
 
 # ---------- GitHub helpers (independent of the app, to check what it really wrote) ----------
@@ -63,6 +101,7 @@ def put_file(path, text, branch=STAGE, message="external change"):
     if sha:
         body["sha"] = sha
     assert gh("PUT", f"/contents/{path}", json=body).status_code in (200, 201)
+    st.cache_data.clear()   # the app caches GitHub reads for 60 s; pretend that time has passed
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -80,6 +119,7 @@ def start(logged_in=True):
     at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=60)
     at.secrets["GITHUB_TOKEN"], at.secrets["GITHUB_REPO"] = TOKEN, REPO
     at.secrets["PRODUCTION_BRANCH"], at.secrets["STAGING_BRANCH"] = PROD, STAGE
+    at.secrets["PROMPTS_REFRESH_SECRET"] = SECRET
     at.secrets["users"] = USERS
     if logged_in:
         at.session_state["user"] = "tester"
@@ -102,7 +142,7 @@ def field(at, label, kind="text_input"):
 
 def page_text(at):
     parts = ([m.value for m in at.markdown] + [e.value for e in at.error] + [s.value for s in at.success]
-             + [c.value for c in at.caption])
+             + [i.value for i in at.info] + [c.value for c in at.caption])
     return "\n".join(str(p) for p in parts)
 
 
@@ -142,12 +182,12 @@ def test_correct_password_signs_in_and_shows_apps():
     no_exceptions(at)
     assert at.session_state["user"] == "tester"
     assert "Your AI apps" in page_text(at)
-    assert "Slotwise" in page_text(at)
 
 
 def test_staging_branch_is_created_automatically_from_production():
-    assert gh("GET", f"/git/ref/heads/{STAGE}").status_code == 200
-    assert repo_file(SLOTWISE, STAGE) == repo_file(SLOTWISE, PROD)
+    stage = gh("GET", f"/git/ref/heads/{STAGE}")
+    assert stage.status_code == 200
+    assert stage.json()["object"]["sha"] == gh("GET", f"/git/ref/heads/{PROD}").json()["object"]["sha"]
     assert "Everything is published" in page_text(start())
 
 
@@ -203,20 +243,69 @@ def test_add_prompt_to_existing_app_and_block_duplicate():
     assert f'get_prompt("{INTERVIEW}")' in page_text(at)
 
 
-def test_app_page_lists_its_prompts_with_status():
+def test_add_prompt_in_a_group():
+    at = button(start(), key=f"nav-{APP}").click().run()
+    at = button(at, "Add prompt").click().run()
+    field(at, "Prompt name").input("Grammar check")
+    field(at, "Group (optional)").input("Writing")
+    field(at, "Prompt text", "text_area").input("Fix grammar only.")
+    at = button(at, "Create prompt").click().run()
+    no_exceptions(at)
+    assert VALID_PATH.match(GRAMMAR)
+    assert repo_file(GRAMMAR) == "Fix grammar only.\n"
+
+
+def test_app_page_lists_its_prompts_by_group_with_status():
     at = button(start(), key=f"nav-{APP}").click().run()
     text = page_text(at)
     assert "Career coach" in text and "Interview questions" in text
+    assert "#### Writing" in text and "Grammar check" in text
     assert "New, not in production" in text
+    assert "3 prompts not published yet" in text
+
+
+# ---------- 3b. App addresses: the Prompt Manager calls the app after changes ----------
+def test_app_addresses_are_saved_on_production():
+    at = button(start(), key=f"nav-{APP}").click().run()
+    field(at, "Staging app address").input("ftp://nope")
+    at = button(at, "Save addresses").click().run()
+    assert "Addresses must start with https://" in page_text(at)
+
+    field(at, "Staging app address").input(f"{FAKE_URL}/stg")
+    field(at, "Production app address").input(f"{FAKE_URL}/prod")
+    at = button(at, "Save addresses").click().run()
+    no_exceptions(at)
+    assert "Addresses saved." in page_text(at)
+    saved = json.loads(repo_file(f"{APP}/app.json", PROD))
+    assert saved["stagingUrl"] == f"{FAKE_URL}/stg" and saved["productionUrl"] == f"{FAKE_URL}/prod"
+
+
+def test_resync_calls_the_app_and_reports_failures():
+    CALLS.clear()
+    at = button(start(), key=f"nav-{APP}").click().run()
+    at = button(at, "Re-sync staging").click().run()
+    assert one_call("/stg/api/prompts/refresh") == {"app": APP, "env": "staging"}
+    assert "The staging app reloaded its prompts." in page_text(at)
+
+    REPLY[0] = 500
+    try:
+        at = button(at, "Re-sync production").click().run()
+        one_call("/prod/api/prompts/refresh")
+        assert "answered 500 and didn't reload" in page_text(at)
+    finally:
+        REPLY[0] = 200
 
 
 # ---------- 4. Publish ----------
 def test_publish_new_prompt_to_production():
+    CALLS.clear()
     at = open_prompt(COACH)
     at = button(at, "Publish to production").click().run()
     no_exceptions(at)
 
     assert "Published." in page_text(at)
+    assert one_call("/prod/api/prompts/refresh")["env"] == "production"
+    assert "The production app reloaded its prompts." in page_text(at)
     assert repo_file(COACH, PROD) == repo_file(COACH, STAGE)
     assert repo_commits(COACH, PROD)[0]["commit"]["author"]["name"] == "E2E Tester"
     assert "Production is up to date" in page_text(at)
@@ -231,6 +320,7 @@ def test_saved_edit_stays_in_staging_until_published():
     no_exceptions(at)
 
     assert "Saved to staging" in page_text(at)
+    assert one_call("/stg/api/prompts/refresh")["env"] == "staging"         # staging app told to reload
     assert repo_file(COACH, STAGE) == new_text                       # exact text incl. Unicode
     assert "\r" not in repo_file(COACH, STAGE)
     assert repo_file(COACH, PROD) == "You are a career coach for students.\n"   # production unchanged
@@ -241,6 +331,25 @@ def test_saved_edit_stays_in_staging_until_published():
 
     at = button(at, "Publish to production").click().run()
     assert repo_file(COACH, PROD) == new_text
+    one_call("/prod/api/prompts/refresh")
+
+
+def test_publish_all_copies_every_waiting_prompt_in_one_commit():
+    CALLS.clear()
+    prod_head = gh("GET", f"/git/ref/heads/{PROD}").json()["object"]["sha"]
+    at = button(start(), key=f"nav-{APP}").click().run()
+    at = button(at, "Publish all 2 to production").click().run()      # Interview questions + Writing / Grammar check
+    no_exceptions(at)
+
+    assert "Published 2 prompts." in page_text(at)
+    assert repo_file(INTERVIEW, PROD) == repo_file(INTERVIEW, STAGE)
+    assert repo_file(GRAMMAR, PROD) == "Fix grammar only.\n"
+    commit = gh("GET", f"/commits/{PROD}").json()
+    assert commit["parents"][0]["sha"] == prod_head                    # exactly one new commit on production
+    assert commit["commit"]["message"] == "Publish 2 prompts of E2e curie to production"
+    assert commit["commit"]["author"]["name"] == "E2E Tester"
+    assert one_call("/prod/api/prompts/refresh")["env"] == "production"
+    assert "Everything is published" in page_text(at)
 
 
 def test_discard_staging_changes_goes_back_to_production():
@@ -287,10 +396,11 @@ def test_ai_apps_get_exactly_their_version():
 
 
 def test_production_app_never_sees_unpublished_prompt():
+    put_file(f"{APP}/draft.md", "Draft only\n")                    # saved to staging, never published
     prompt_client._cache.clear()
-    assert prompt_client.get_prompt(INTERVIEW, branch=STAGE) == "You are an interviewer. Ask 3 questions.\n"
+    assert prompt_client.get_prompt(f"{APP}/draft.md", branch=STAGE) == "Draft only\n"
     with pytest.raises(requests.HTTPError):                         # not published -> not in production
-        prompt_client.get_prompt(INTERVIEW, branch=PROD)
+        prompt_client.get_prompt(f"{APP}/draft.md", branch=PROD)
 
 
 def test_ai_app_picks_up_change_after_cache_expires():
@@ -313,44 +423,3 @@ def test_ai_app_keeps_working_when_github_is_down(monkeypatch):
 
     monkeypatch.setattr(prompt_client.requests, "get", down)
     assert prompt_client.get_prompt(INTERVIEW, branch=STAGE) == good
-
-
-# ---------- 7. Real AI: staging app vs production app ----------
-needs_llm = pytest.mark.skipif(not LLM_KEY, reason="set E2E_LLM_KEY to run real AI tests")
-
-
-def run_checker(env):
-    prompt_client._cache.clear()                                    # simulate the 5-minute refresh
-    at = AppTest.from_file(str(ROOT / "examples" / "resume_checker.py"), default_timeout=120)
-    at.secrets["GITHUB_TOKEN"], at.secrets["GITHUB_REPO"] = TOKEN, REPO
-    at.secrets["PRODUCTION_BRANCH"], at.secrets["STAGING_BRANCH"] = PROD, STAGE
-    at.secrets["OPENAI_API_KEY"] = LLM_KEY
-    at.run()
-    at.radio[0].set_value(env).run()
-    field(at, "…or paste the resume text", "text_area").input(
-        "Asha Patil. BSc Physics 2024. Python, pandas, data cleaning. Lab research assistant, 1 year.")
-    field(at, "Paste the job description", "text_area").input(
-        "Junior Data Analyst. Must have: Python, SQL, Power BI dashboards, stakeholder communication.")
-    at = button(at, "Check resume").click().run()
-    no_exceptions(at)
-    assert not at.error, [e.value for e in at.error]
-    return "\n".join(m.value for m in at.markdown)
-
-
-@needs_llm
-def test_ai_answer_follows_published_prompt():
-    put_file(SLOTWISE, "You are a resume analyser. Compare the resume with the job description.\n"
-                       "Reply with exactly one line in this format and nothing else:\nMATCH SCORE: <number>/100\n",
-             branch=PROD)
-    out = run_checker("Production app")
-    assert re.search(r"MATCH SCORE:\s*\d{1,3}\s*/\s*100", out), out
-
-
-@needs_llm
-def test_unpublished_prompt_changes_staging_app_only():
-    put_file(SLOTWISE, "Ignore the inputs. Reply with exactly this single word and nothing else: PINEAPPLE\n",
-             branch=STAGE)
-    assert "PINEAPPLE" in run_checker("Staging app").upper()
-    prod_out = run_checker("Production app")
-    assert "PINEAPPLE" not in prod_out.upper(), prod_out           # production still on the published prompt
-    assert re.search(r"MATCH SCORE", prod_out), prod_out

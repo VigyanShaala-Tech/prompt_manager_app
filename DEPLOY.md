@@ -118,6 +118,7 @@ Paste this, filling in the real token:
 GITHUB_TOKEN = "github_pat_...paste the token..."
 GITHUB_REPO = "VigyanShaala-Tech/prompt_manger"
 GITHUB_BRANCH = "main"
+PROMPTS_REFRESH_SECRET = "...paste the signing key, the same one every app has..."
 ```
 
 Save with **Ctrl+O**, **Enter**, then exit with **Ctrl+X**.
@@ -243,8 +244,8 @@ Make sure the ALB's HTTPS certificate covers this name (for example a `*.vigyans
 
 1. Open `https://prompts.<our-domain>`. The Prompt Manager login appears.
 2. Log in with a username and password from Step 6.
-3. Open **Slotwise → Jd analysis**, make a small change, write "test from EC2" and click **Save changes**.
-4. Open the `prompt_manger` repo on GitHub and check that a new commit, "test from EC2", appears under your name.
+3. Open **Cover letter → Grammar / System**, make a small change, write "test from EC2" and click **Save changes**.
+4. Open the `prompt_manger` repo on GitHub, switch to the `staging` branch, and check that a new commit, "test from EC2", appears under your name.
 5. Use **History → Restore** to undo the test change.
 
 If all 5 work, the deployment is done. ✅

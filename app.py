@@ -1,11 +1,15 @@
 """Prompt Manager: edit AI prompts stored in a GitHub repo. Every save is a commit.
 
-Journey: Home (all apps) -> App (its prompts) -> Prompt (edit + history).
-Repo layout behind the scenes: <app>/<prompt>.txt, e.g. slotwise/jd_analysis.txt
+Journey: Home (all apps) -> App (its prompts, by group) -> Prompt (edit, publish, history).
+Repo layout behind the scenes: <app>/<group>/<prompt>.md or <app>/<prompt>.md, plus <app>/app.json
+(on the production branch) with the app's staging and production addresses.
 """
 import base64
 import difflib
+import hashlib
+import hmac
 import html
+import json
 import re
 import time
 from datetime import datetime, timezone
@@ -65,6 +69,8 @@ try:
     PROD = st.secrets.get("PRODUCTION_BRANCH") or st.secrets.get("GITHUB_BRANCH", "main")
     STAGE = st.secrets.get("STAGING_BRANCH", "staging")
     ENVIRONMENT = st.secrets.get("ENVIRONMENT", "")  # e.g. "STAGING" on the test copy of this website
+    # Signs the "reload your prompts" call to each app. Same value in every app's PROMPTS_REFRESH_SECRET.
+    REFRESH_SECRET = st.secrets.get("PROMPTS_REFRESH_SECRET", "")
     USERS = st.secrets.get("users", {})
 except Exception:
     st.error("Missing settings. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and fill it in.")
@@ -169,8 +175,20 @@ def prompt_files(branch):
     tree = gh("GET", f"/git/trees/{branch}", params={"recursive": 1})["tree"]
     return {
         t["path"]: t["sha"] for t in tree
-        if t["type"] == "blob" and t["path"].count("/") == 1 and t["path"].endswith(PROMPT_EXT)
+        if t["type"] == "blob" and t["path"].count("/") in (1, 2) and t["path"].endswith(PROMPT_EXT)
     }
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def app_config(app):
+    """<app>/app.json on production: {"name", "stagingUrl", "productionUrl"}. ({}, None) if it doesn't exist."""
+    try:
+        text, sha = read(f"{app}/app.json", PROD)
+        return json.loads(text), sha
+    except GitHubError as e:
+        if e.status == 404:
+            return {}, None
+        raise
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -205,9 +223,44 @@ def slug(name):
 
 
 def nice(name):
-    """slotwise -> Slotwise, jd_analysis.txt -> Jd analysis"""
-    text = name.rsplit("/", 1)[-1].rsplit(".", 1)[0].replace("_", " ").replace("-", " ")
-    return text[:1].upper() + text[1:]
+    """cover-letter -> Cover letter, app/jd_analysis.txt -> Jd analysis, app/grammar/system.md -> Grammar / System"""
+    parts = name.split("/")
+    words = [p.rsplit(".", 1)[0].replace("_", " ").replace("-", " ") for p in (parts[1:] or parts)]
+    return " / ".join(w[:1].upper() + w[1:] for w in words)
+
+
+def group_of(path):
+    parts = path.split("/")
+    return parts[1] if len(parts) == 3 else ""
+
+
+def sign(secret, timestamp, body):
+    """HMAC-SHA256 of "<timestamp>.<body>". prompt_client.verify_refresh() checks it on the app side."""
+    return "sha256=" + hmac.new(secret.encode(), f"{timestamp}.{body}".encode(), hashlib.sha256).hexdigest()
+
+
+def notify(app, env):
+    """Tell one deploy of an app to reload its prompts. Returns a sentence for the message shown after a save."""
+    url = app_config(app)[0].get("stagingUrl" if env == "staging" else "productionUrl", "").strip()
+    if not url:
+        return f"No {env} address is set for {nice(app)}, so it picks up the change on its own schedule."
+    if not REFRESH_SECRET:
+        return f"PROMPTS_REFRESH_SECRET isn't set, so the {env} app wasn't told to reload."
+    body = json.dumps({"app": app, "env": env})
+    ts = str(int(time.time()))
+    try:
+        r = requests.post(url.rstrip("/") + "/api/prompts/refresh", data=body, timeout=10, headers={
+            "Content-Type": "application/json", "X-Prompts-Timestamp": ts,
+            "X-Prompts-Signature": sign(REFRESH_SECRET, ts, body)})
+        if r.ok:
+            return f"The {env} app reloaded its prompts."
+        return f"The {env} app answered {r.status_code} and didn't reload. Use Re-sync on the app page to try again."
+    except requests.RequestException:
+        return f"The {env} app didn't respond, so it may still use the old prompt. Use Re-sync on the app page."
+
+
+def valid_url(url):
+    return not url or re.match(r"^(https://[^\s/]+|http://(localhost|127\.0\.0\.1)(:\d+)?)(/\S*)?$", url)
 
 
 def ago(iso):
@@ -251,7 +304,8 @@ def save_prompt(path, sha, text_key, msg_key):
     message = st.session_state.get(msg_key, "").strip() or f"Update {nice(path)}"
     try:
         write(path, text, message, sha)
-        flash("success", "Saved to staging. Test it in the staging app, then publish it from the Publish tab.")
+        flash("success", "Saved to staging. " + notify(path.split("/")[0], "staging")
+              + " Test it there, then publish it from the Publish tab.")
     except GitHubError as e:
         if e.status in (409, 422):
             st.session_state["lost_draft"] = text
@@ -264,7 +318,7 @@ def save_prompt(path, sha, text_key, msg_key):
 def restore_prompt(path, text, message, sha):
     try:
         write(path, text, message, sha)
-        flash("success", "Restored in staging. Publish it to make it live.")
+        flash("success", "Restored in staging. " + notify(path.split("/")[0], "staging") + " Publish it to make it live.")
     except GitHubError as e:
         flash("error", f"Couldn't restore. {e}")
 
@@ -272,16 +326,58 @@ def restore_prompt(path, text, message, sha):
 def publish_prompt(path, text, prod_sha):
     try:
         write(path, text, f"Publish {nice(path)} ({nice(path.split('/')[0])}) to production", prod_sha, branch=PROD)
-        flash("success", f"Published. Production {nice(path.split('/')[0])} starts using it within 5 minutes.")
+        flash("success", "Published. " + notify(path.split("/")[0], "production"))
     except GitHubError as e:
         flash("error", "Production changed while you were looking. Reload the page and publish again."
               if e.status in (409, 422) else f"Couldn't publish. {e}")
 
 
+def publish_app(app, paths):
+    """Copy every unpublished prompt of one app from staging to production in ONE commit.
+    Blobs are shared between branches, so production just points at staging's file versions."""
+    try:
+        head = gh("GET", f"/git/ref/heads/{PROD}")["object"]["sha"]
+        base_tree = gh("GET", f"/git/commits/{head}")["tree"]["sha"]
+        tree = gh("POST", "/git/trees", json={"base_tree": base_tree, "tree": [
+            {"path": p, "mode": "100644", "type": "blob", "sha": stage_files[p]} for p in paths]})["sha"]
+        who = {"name": ME["name"], "email": ME.get("email") or f"{st.session_state['user']}@prompt-manager.local"}
+        commit = gh("POST", "/git/commits", json={
+            "message": f"Publish {len(paths)} prompt{'s' if len(paths) != 1 else ''} of {nice(app)} to production",
+            "tree": tree, "parents": [head], "author": who})["sha"]
+        gh("PATCH", f"/git/refs/heads/{PROD}", json={"sha": commit, "force": False})  # fails if production moved
+        flash("success", f"Published {len(paths)} prompt{'s' if len(paths) != 1 else ''}. "
+              + notify(app, "production"))
+    except GitHubError as e:
+        flash("error", "Production changed while you were looking. Reload the page and publish again."
+              if e.status in (409, 422) else f"Couldn't publish. {e}")
+    finally:
+        st.cache_data.clear()
+
+
+def resync(app, env):
+    flash("info", notify(app, env))
+
+
+def save_addresses(app, cfg, sha):
+    new = {"name": cfg.get("name") or nice(app),
+           "stagingUrl": st.session_state[f"url-stg-{app}"].strip(),
+           "productionUrl": st.session_state[f"url-prod-{app}"].strip()}
+    if not all(valid_url(u) for u in (new["stagingUrl"], new["productionUrl"])):
+        flash("error", "Addresses must start with https:// (or http://localhost for testing).")
+        return
+    try:
+        write(f"{app}/app.json", json.dumps(new, indent=2) + "\n", f"Set the app addresses of {nice(app)}",
+              sha, branch=PROD)
+        flash("success", "Addresses saved.")
+    except GitHubError as e:
+        flash("error", f"Couldn't save the addresses. {e}")
+
+
 def discard_staging(path, prod_text, stage_sha):
     try:
         write(path, prod_text, f"Discard staging changes to {nice(path)}", stage_sha)
-        flash("success", "Staging changes discarded. Staging now matches production.")
+        flash("success", "Staging changes discarded. Staging now matches production. "
+              + notify(path.split("/")[0], "staging"))
     except GitHubError as e:
         flash("error", f"Couldn't discard. {e}")
 
@@ -314,17 +410,21 @@ def check_name(label, name, max_len=40):
 
 def developer_box(app, path=None):
     with st.expander("For developers: connect this to the AI app"):
-        st.markdown("1. Copy `prompt_client.py` from the "
-                    "[prompt_manager_app](https://github.com/VigyanShaala-Tech/prompt_manager_app) repo into the app.")
-        st.markdown("2. Set these environment variables. Use `PROMPTS_BRANCH` to pick which version the app reads:")
+        st.markdown("1. Give each deploy of the app these settings. `PROMPTS_BRANCH` picks the version it reads:")
         st.code(f"GITHUB_TOKEN=<read-only token for {REPO}>\nPROMPTS_REPO={REPO}\n"
                 f"PROMPTS_BRANCH={STAGE}   # staging copy of the app: sees saved, unpublished changes\n"
-                f"PROMPTS_BRANCH={PROD}      # production app: sees only published prompts", language="bash")
-        st.markdown("3. Load the prompt where you call the AI:")
-        target = path or f"{app}/<prompt>.txt"
-        st.code(f'from prompt_client import get_prompt\n\nsystem_prompt = get_prompt("{target}")', language="python")
-        st.caption("Saved changes reach the staging app, and published changes reach production, within 5 minutes. "
-                   "No redeploy needed.")
+                f"PROMPTS_BRANCH={PROD}      # production app: sees only published prompts\n"
+                "PROMPTS_REFRESH_SECRET=<same value as in the Prompt Manager>", language="bash")
+        target = path or f"{app}/<group>/<prompt>.md"
+        st.markdown(f"2. Load the prompt where you call the AI: the file `{target}` on that branch.")
+        st.markdown("3. **Web apps** (Next.js, FastAPI, Flask): keep prompts in memory and add "
+                    "`POST /api/prompts/refresh`, which re-downloads them. Accept the call only if "
+                    "`X-Prompts-Signature` equals `sha256=` + HMAC-SHA256(secret, `<X-Prompts-Timestamp>.<body>`) "
+                    "and the timestamp is under 5 minutes old (`prompt_client.verify_refresh()` does this in Python). "
+                    "Then set the app's addresses on its page here.")
+        st.markdown("4. **Streamlit apps** can't receive that call: copy `prompt_client.py` from the "
+                    "[prompt_manager_app](https://github.com/VigyanShaala-Tech/prompt_manager_app) repo and use "
+                    f'`get_prompt("{target}")`. It checks for changes every 5 minutes.')
 
 
 # ---------- Load data ----------
@@ -382,15 +482,14 @@ if view == "home":
     head, action = st.columns([4, 1])
     with head:
         title("Your AI apps", "Each app has its own prompts. Edits are saved to <b>staging</b> first so you can "
-                              "test them. When a prompt is ready, <b>publish</b> it and the live app uses it "
-                              "within 5 minutes.")
+                              "test them. When a prompt is ready, <b>publish</b> it and the live app uses it.")
     action.write("")
     action.button("Add app", type="primary", on_click=go, args=("new_app",), use_container_width=True, key="home-add")
 
     if not apps:
         st.markdown("**Get started in three steps**")
         for n, step in enumerate([
-            "Add an app, e.g. <b>Slotwise</b>, and write its first prompt.",
+            "Add an app, e.g. <b>Cover letter</b>, and write its first prompt.",
             "Edit and <b>Save</b>: the change goes to staging, where you can test it safely.",
             "<b>Publish</b> when it's ready: the live app starts using it. Every version is kept.",
         ], 1):
@@ -414,12 +513,43 @@ elif view == "app":
     action.write("")
     action.button("Add prompt", type="primary", on_click=go, args=("new_prompt", cur_app),
                   use_container_width=True)
-    for p in apps[cur_app]:
+    waiting = [p for p in apps[cur_app] if status(p) != "live"]
+    if waiting:
         with st.container(border=True):
-            info, btn = st.columns([5, 1])
-            info.markdown(f'<div class="pm-row-title">{esc(nice(p))}</div>'
-                          f'<div class="pm-meta">{badge(p)} · {changed_line(p)}</div>', unsafe_allow_html=True)
-            btn.button("Open", key=f"open-{p}", on_click=go, args=("prompt", cur_app, p), use_container_width=True)
+            st.markdown(f"**{len(waiting)} prompt{'s' if len(waiting) != 1 else ''} not published yet:** "
+                        + ", ".join(esc(nice(p)) for p in waiting))
+            st.button(f"Publish all {len(waiting)} to production", type="primary", key=f"publish-all-{cur_app}",
+                      on_click=publish_app, args=(cur_app, waiting),
+                      help="Copies every unpublished prompt of this app to production in one step.")
+
+    groups = {}
+    for p in apps[cur_app]:
+        groups.setdefault(group_of(p), []).append(p)
+    for g in sorted(groups, key=lambda g: (g != "", g)):  # prompts without a group first
+        if g:
+            st.markdown(f"#### {esc(nice('x/' + g))}")
+        for p in groups[g]:
+            with st.container(border=True):
+                info, btn = st.columns([5, 1])
+                info.markdown(f'<div class="pm-row-title">{esc(nice(p).rsplit(" / ", 1)[-1])}</div>'
+                              f'<div class="pm-meta">{badge(p)} · {changed_line(p)}</div>', unsafe_allow_html=True)
+                btn.button("Open", key=f"open-{p}", on_click=go, args=("prompt", cur_app, p), use_container_width=True)
+
+    cfg, cfg_sha = app_config(cur_app)
+    with st.expander("App addresses and Re-sync"):
+        st.caption("After a save, the Prompt Manager tells the staging app to reload its prompts; after a publish, "
+                   "the production app. Leave an address empty if that app checks for changes on its own.")
+        st.text_input("Staging app address", cfg.get("stagingUrl", ""), key=f"url-stg-{cur_app}",
+                      placeholder="https://staging.example.org")
+        st.text_input("Production app address", cfg.get("productionUrl", ""), key=f"url-prod-{cur_app}",
+                      placeholder="https://example.org")
+        save_col, stg_col, prod_col = st.columns(3)
+        save_col.button("Save addresses", on_click=save_addresses, args=(cur_app, cfg, cfg_sha),
+                        use_container_width=True)
+        stg_col.button("Re-sync staging", on_click=resync, args=(cur_app, "staging"), use_container_width=True,
+                       help="Tell the staging app to reload its prompts now.")
+        prod_col.button("Re-sync production", on_click=resync, args=(cur_app, "production"),
+                        use_container_width=True, help="Tell the production app to reload its prompts now.")
     developer_box(cur_app)
 
 elif view == "prompt":
@@ -451,7 +581,7 @@ elif view == "prompt":
                 st.code("\n".join(difflib.unified_diff(prod_text.splitlines(), current.splitlines(),
                                                        "production (live)", "staging", lineterm="")),
                         language="diff")
-            st.caption("Tested it in the staging app? Publishing makes the live app use it within 5 minutes.")
+            st.caption("Tested it in the staging app? Publishing makes the live app use it.")
             pub, disc = st.columns(2)
             pub.button("Publish to production", type="primary", use_container_width=True,
                        on_click=publish_prompt, args=(cur_prompt, current, prod_sha))
@@ -507,7 +637,7 @@ elif view == "prompt":
 
 elif view == "new_app":
     st.button("Back to all apps", on_click=go, args=("home",))
-    title("Add an app", "An app is one of our AI products, like Slotwise or Curie. "
+    title("Add an app", "An app is one of our AI products, like the cover letter writer or Curie. "
                         "Give it a name and write its first prompt. You can add more prompts later.")
     with st.form("new_app"):
         app_label = st.text_input("App name", placeholder="Curie")
@@ -519,7 +649,7 @@ elif view == "new_app":
         submitted = st.form_submit_button("Create app", type="primary")
     if submitted:
         err = check_name("app name", app_label) or check_name("prompt name", prompt_label, 60)
-        new_path = f"{slug(app_label)}/{slug(prompt_label)}.txt"
+        new_path = f"{slug(app_label)}/{slug(prompt_label)}.md"
         if not err and slug(app_label) in apps:
             err = f"An app called {nice(slug(app_label))} already exists. Open it from the sidebar to add prompts."
         if not err and not text.strip():
@@ -539,16 +669,22 @@ elif view == "new_app":
 elif view == "new_prompt":
     st.button(f"Back to {nice(cur_app)}", on_click=go, args=("app", cur_app))
     title(f"Add a prompt to {nice(cur_app)}", "Give the prompt a short name and write what the AI should do.")
+    existing_groups = sorted({group_of(p) for p in apps[cur_app]} - {""})
     with st.form("new_prompt"):
         prompt_label = st.text_input("Prompt name", placeholder="Interview questions",
                                      help="A short name for what this prompt does.")
+        group_label = st.text_input("Group (optional)", placeholder=", ".join(existing_groups) or "e.g. Grammar",
+                                    help="Prompts in the same group are listed together. Type an existing group "
+                                         "name to add to it, or a new one to create it.")
         text = st.text_area("Prompt text", height=260, placeholder="You are an interviewer. ...",
                             help="The instructions the AI follows. You can change this any time.")
         submitted = st.form_submit_button("Create prompt", type="primary")
     if submitted:
-        err = check_name("prompt name", prompt_label, 60)
-        new_path = f"{cur_app}/{slug(prompt_label)}.txt"
-        if not err and new_path in prompts:
+        err = check_name("prompt name", prompt_label, 60) or (
+            group_label.strip() and check_name("group name", group_label))
+        folder = f"{cur_app}/{slug(group_label)}" if group_label.strip() else cur_app
+        new_path = f"{folder}/{slug(prompt_label)}.md"
+        if not err and any(p.rsplit(".", 1)[0] == new_path.rsplit(".", 1)[0] for p in prompts):
             err = f"{nice(cur_app)} already has a prompt called {nice(new_path)}."
         if not err and not text.strip():
             err = "Please write the prompt text."
@@ -558,7 +694,7 @@ elif view == "new_prompt":
             try:
                 write(new_path, text.strip() + "\n", f"Add prompt {prompt_label.strip()} to {nice(cur_app)}")
                 go("prompt", cur_app, new_path)
-                flash("success", f"Prompt created in staging. Publish it when it's ready. "
+                flash("success", f"Prompt created in staging. {notify(cur_app, 'staging')} Publish it when it's ready. "
                                  f"A developer can load it with get_prompt(\"{new_path}\").")
                 st.rerun()
             except GitHubError as e:
