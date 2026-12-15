@@ -418,7 +418,9 @@ def save_prompt(path, sha, text_key, msg_key):
         flash("success", "Saved to staging. " + notify(path.split("/")[0], "staging")
               + " Test it there, then publish it from the Publish tab.")
     except GitHubError as e:
-        if e.status in (409, 422):
+        if e.status in (409, 422) and read(path)[0] == text:  # e.g. Save clicked twice: the first click saved it
+            flash("success", "Saved to staging. Test it there, then publish it from the Publish tab.")
+        elif e.status in (409, 422):
             st.session_state["lost_draft"] = text
             flash("error", "Someone else saved this prompt while you were editing, so your change wasn't saved. "
                            "Their version is shown now; your text is kept below so you can re-apply it.")
@@ -529,17 +531,31 @@ def developer_box(app, path=None):
         else:
             st.info("No app address yet, so the app isn't told when prompts change. "
                     "Add its addresses under **App addresses and Re-sync** on the app's page.")
-        st.markdown("1. Give each deploy of the app these settings. `PROMPTS_BRANCH` picks the version it reads:")
-        st.code(f"GITHUB_TOKEN=<read-only token for {REPO}>\nPROMPTS_REPO={REPO}\n"
-                f"PROMPTS_BRANCH={STAGE}   # staging copy of the app: sees saved, unpublished changes\n"
-                f"PROMPTS_BRANCH={PROD}      # production app: sees only published prompts\n"
-                "PROMPTS_REFRESH_SECRET=<same value as in the Prompt Manager>", language="bash")
+        repo_name = REPO.split("/")[-1]
+        st.markdown(f"""
+**Step 1. Get a read-only GitHub token** (2 minutes, once per app)
+
+1. Open [github.com/settings/personal-access-tokens/new](https://github.com/settings/personal-access-tokens/new).
+2. **Resource owner:** `{REPO.split("/")[0]}`. **Expiration:** 1 year.
+3. **Repository access:** Only select repositories → `{repo_name}`.
+4. **Permissions → Repository permissions → Contents:** Read-only.
+5. Click **Generate token** and copy it (GitHub shows it only once). If your organization asks for approval, an owner approves it under the organization's settings.
+
+**Step 2. Add these settings to the app's hosting** (for example Elestio → your app → Environment variables)
+""")
+        st.code(f"GITHUB_TOKEN=<the token from step 1>\n"
+                f"PROMPTS_REPO={REPO}\n"
+                f"PROMPTS_BRANCH={STAGE}      # on the staging copy of the app; use {PROD} on the live app\n"
+                "PROMPTS_REFRESH_SECRET=<ask the Prompt Manager admin: same value as on its server>", language="bash")
         target = path or f"{app}/<group>/<prompt>.md"
-        st.markdown(f"2. Load the prompt where you call the AI: the file `{target}` on that branch.")
-        st.markdown("3. Add `POST /api/prompts/refresh` to the app. It re-downloads the prompts when the Prompt "
-                    "Manager calls it. Accept the call only if `X-Prompts-Signature` equals `sha256=` + "
-                    "HMAC-SHA256(secret, `<X-Prompts-Timestamp>.<body>`) and the timestamp is under 5 minutes old "
-                    "(`prompt_client.verify_refresh()` does this in Python). Then set the app's addresses here.")
+        st.markdown(f"""
+**Step 3. Read the prompt in the app's code:** the file `{target}` on that branch. For a Next.js app, copy
+`lib/prompts.ts` and `app/api/prompts/refresh/route.ts` from the cover letter app: they load the prompts and
+add the reload address (`POST /api/prompts/refresh`) that this Prompt Manager calls.
+
+**Step 4. Connect it here:** put the app's staging and live web addresses under **App addresses and Re-sync**
+on the app's page. After that, Save reloads the staging app and Publish reloads the live app within seconds.
+""")
         st.caption("Only for Streamlit apps, which can't receive that call: use `get_prompt()` from "
                    "[prompt_client.py](https://github.com/VigyanShaala-Tech/prompt_manager_app/blob/main/prompt_client.py) "
                    "instead. It checks GitHub for changes every 5 minutes.")

@@ -453,3 +453,21 @@ def test_team_page_adds_and_removes_emails_on_production():
     at = button(at, key="rm-asha@vigyanshaala.org").click().run()
     assert "Removed asha@vigyanshaala.org" in page_text(at)
     assert json.loads(repo_file("team.json", PROD))["emails"] == sorted(before)
+
+
+def test_two_saves_in_a_row_both_work():
+    at = open_prompt(COACH)
+    for i in range(2):
+        field(at, "Prompt text", "text_area").input(f"Second-save check {i}")
+        at = button(at.run(), "Save changes").click().run()
+        assert "Saved to staging" in page_text(at), page_text(at)[-400:]
+        assert repo_file(COACH) == f"Second-save check {i}"
+
+
+def test_double_click_on_save_is_not_a_conflict():
+    at = open_prompt(COACH)
+    field(at, "Prompt text", "text_area").input("Double click text")
+    at = at.run()
+    put_file(COACH, "Double click text")                 # the first click already saved this exact text
+    at = button(at, "Save changes").click().run()        # the second click still carries the old version id
+    assert "Saved to staging" in page_text(at) and "Someone else saved" not in page_text(at)
