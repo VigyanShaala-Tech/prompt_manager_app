@@ -55,6 +55,10 @@ h1, h2, h3 { color: #16233A; letter-spacing: -0.02em; }
 .pm-live { background: #E3F2E7; color: #1D5E30; }
 .pm-changed { background: #FFF1CC; color: #6E4B00; }
 .pm-new { background: #E4ECFA; color: #1F3A68; }
+.pm-avatar { flex: none; width: 3.5rem; height: 3.5rem; border-radius: 50%; background: #1F3A68; color: #fff;
+  display: inline-flex; align-items: center; justify-content: center; font-weight: 700; font-size: 1.25rem; }
+.pm-profile { display: flex; gap: 1rem; align-items: center; }
+.pm-section { font-weight: 700; color: #16233A; font-size: 1.1rem; margin: 1.5rem 0 .25rem; }
 .pm-env { background: #FFF1CC; color: #6E4B00; border: 1px solid #F2D27A; border-radius: 8px;
   padding: .5rem .9rem; font-weight: 700; margin-bottom: 1rem; }
 textarea { line-height: 1.6 !important; font-size: .975rem !important; }
@@ -377,6 +381,26 @@ def remove_member(emails, sha, email):
         flash("success", f"Removed {email}. They can't sign in any more.")
 
 
+def sign_out():
+    microsoft = MICROSOFT and st.user.get("is_logged_in")
+    st.session_state.clear()
+    if microsoft:
+        st.logout()
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def my_changes(email):
+    """Your last 10 saves and publishes, newest first."""
+    commits = []
+    for branch in (STAGE, PROD):
+        commits += gh("GET", "/commits", params={"author": email, "sha": branch, "per_page": 10})
+    seen, out = set(), []
+    for c in sorted(commits, key=lambda c: c["commit"]["author"]["date"], reverse=True):
+        if c["sha"] not in seen:
+            seen.add(c["sha"]); out.append(c)
+    return out[:10]
+
+
 def go(view, app=None, prompt=None):
     st.session_state.update(view=view, app=app, prompt=prompt)
 
@@ -496,7 +520,15 @@ def check_name(label, name, max_len=40):
 
 
 def developer_box(app, path=None):
+    cfg = app_config(app)[0]
+    linked = [env for env, key in (("staging", "stagingUrl"), ("live", "productionUrl")) if cfg.get(key)]
     with st.expander("For developers: connect this to the AI app"):
+        if linked:
+            st.success(f"Connected: Save tells the staging app to reload, Publish tells the live app. "
+                       f"Changes show up within seconds ({' and '.join(linked)} address set).")
+        else:
+            st.info("No app address yet, so the app isn't told when prompts change. "
+                    "Add its addresses under **App addresses and Re-sync** on the app's page.")
         st.markdown("1. Give each deploy of the app these settings. `PROMPTS_BRANCH` picks the version it reads:")
         st.code(f"GITHUB_TOKEN=<read-only token for {REPO}>\nPROMPTS_REPO={REPO}\n"
                 f"PROMPTS_BRANCH={STAGE}   # staging copy of the app: sees saved, unpublished changes\n"
@@ -504,14 +536,13 @@ def developer_box(app, path=None):
                 "PROMPTS_REFRESH_SECRET=<same value as in the Prompt Manager>", language="bash")
         target = path or f"{app}/<group>/<prompt>.md"
         st.markdown(f"2. Load the prompt where you call the AI: the file `{target}` on that branch.")
-        st.markdown("3. **Web apps** (Next.js, FastAPI, Flask): keep prompts in memory and add "
-                    "`POST /api/prompts/refresh`, which re-downloads them. Accept the call only if "
-                    "`X-Prompts-Signature` equals `sha256=` + HMAC-SHA256(secret, `<X-Prompts-Timestamp>.<body>`) "
-                    "and the timestamp is under 5 minutes old (`prompt_client.verify_refresh()` does this in Python). "
-                    "Then set the app's addresses on its page here.")
-        st.markdown("4. **Streamlit apps** can't receive that call: copy `prompt_client.py` from the "
-                    "[prompt_manager_app](https://github.com/VigyanShaala-Tech/prompt_manager_app) repo and use "
-                    f'`get_prompt("{target}")`. It checks for changes every 5 minutes.')
+        st.markdown("3. Add `POST /api/prompts/refresh` to the app. It re-downloads the prompts when the Prompt "
+                    "Manager calls it. Accept the call only if `X-Prompts-Signature` equals `sha256=` + "
+                    "HMAC-SHA256(secret, `<X-Prompts-Timestamp>.<body>`) and the timestamp is under 5 minutes old "
+                    "(`prompt_client.verify_refresh()` does this in Python). Then set the app's addresses here.")
+        st.caption("Only for Streamlit apps, which can't receive that call: use `get_prompt()` from "
+                   "[prompt_client.py](https://github.com/VigyanShaala-Tech/prompt_manager_app/blob/main/prompt_client.py) "
+                   "instead. It checks GitHub for changes every 5 minutes.")
 
 
 # ---------- Load data ----------
@@ -552,19 +583,12 @@ with st.sidebar:
                   type="primary" if cur_app == a and view in ("app", "prompt", "new_prompt") else "secondary")
     st.button("Add app", on_click=go, args=("new_app",), use_container_width=True,
               type="primary" if view == "new_app" else "secondary")
-    if MICROSOFT:
-        st.button("Team", on_click=go, args=("team",), use_container_width=True,
-                  type="primary" if view == "team" else "secondary")
     st.divider()
     waiting = sum(status(p) != "live" for p in prompts)
     st.caption(f"{waiting} change{'s' if waiting != 1 else ''} waiting to publish" if waiting
                else "Everything is published")
-    st.caption(f"Signed in as **{ME['name']}**")
-    if st.button("Sign out", use_container_width=True):
-        st.session_state.clear()
-        if MICROSOFT and st.user.get("is_logged_in"):
-            st.logout()
-        st.rerun()
+    st.button(f"{ME['name']} · Profile", key="nav-profile", on_click=go, args=("profile",), icon=":material/person:",
+              use_container_width=True, type="primary" if view == "profile" else "secondary")
 
 # ---------- Main ----------
 if "flash" in st.session_state:
@@ -733,24 +757,49 @@ elif view == "prompt":
 
     developer_box(app_name, cur_prompt)
 
-elif view == "team":
-    title("Team", "People on this list can sign in with their VigyanShaala Microsoft account. "
-                  "Anyone on the team can add or remove people.")
-    emails, team_sha = team()
-    with st.form("add-member", clear_on_submit=False, border=True):
-        st.text_input("Email address", key="new-member", placeholder="name@vigyanshaala.org")
-        st.form_submit_button("Add to team", type="primary", on_click=add_member, args=(emails, team_sha))
-    if not emails:
-        st.info("Nobody is on the team yet. Add the first email above.")
-    for email in emails:
-        with st.container(border=True):
-            who, btn = st.columns([5, 1])
-            who.markdown(f'<div class="pm-row-title">{esc(email)}</div>'
-                         + ('<div class="pm-meta">You</div>' if email == ME.get("email", "").lower() else ""),
-                         unsafe_allow_html=True)
-            if email != ME.get("email", "").lower():  # can't lock yourself out
-                btn.button("Remove", key=f"rm-{email}", on_click=remove_member, args=(emails, team_sha, email),
-                           use_container_width=True)
+elif view == "profile":
+    initials = "".join(w[0] for w in ME["name"].split()[:2]).upper() or "?"
+    method = "Microsoft account" if ME["id"] not in USERS else "Backup login"
+    with st.container(border=True):
+        card, out = st.columns([5, 1])
+        card.markdown(f'<div class="pm-profile"><span class="pm-avatar">{esc(initials)}</span><div>'
+                      f'<div class="pm-title" style="margin:0">{esc(ME["name"])}</div>'
+                      f'<div class="pm-meta">{esc(ME.get("email") or ME["id"])} · Signed in with {method}</div>'
+                      f'</div></div>', unsafe_allow_html=True)
+        out.write("")
+        out.button("Sign out", on_click=sign_out, use_container_width=True)
+
+    if ME.get("email"):
+        st.markdown('<div class="pm-section">Your recent changes</div>', unsafe_allow_html=True)
+        with st.spinner("Loading…"):
+            mine = my_changes(ME["email"])
+        if not mine:
+            st.caption("Nothing yet. Your saves and publishes will show here.")
+        for c in mine:
+            st.markdown(f'<div class="pm-meta">{ago(c["commit"]["author"]["date"])} · '
+                        f'{esc(c["commit"]["message"].splitlines()[0])}</div>', unsafe_allow_html=True)
+
+    if MICROSOFT:
+        st.markdown('<div class="pm-section">Team</div>', unsafe_allow_html=True)
+        st.caption("People on this list can sign in with their VigyanShaala Microsoft account. "
+                   "Anyone on the team can add or remove people.")
+        emails, team_sha = team()
+        with st.form("add-member", border=False):
+            field_col, add_col = st.columns([4, 1], vertical_alignment="bottom")
+            field_col.text_input("Email address", key="new-member", placeholder="name@vigyanshaala.com")
+            add_col.form_submit_button("Add to team", type="primary", on_click=add_member, args=(emails, team_sha),
+                                       use_container_width=True)
+        if not emails:
+            st.info("Nobody is on the team yet. Add the first email above.")
+        for email in emails:
+            with st.container(border=True):
+                who, btn = st.columns([5, 1], vertical_alignment="center")
+                me = email == (ME.get("email") or "").lower()
+                who.markdown(f'<div class="pm-row-title">{esc(email)}</div>'
+                             + ('<div class="pm-meta">You</div>' if me else ""), unsafe_allow_html=True)
+                if not me:  # can't lock yourself out
+                    btn.button("Remove", key=f"rm-{email}", on_click=remove_member, args=(emails, team_sha, email),
+                               use_container_width=True)
 
 elif view == "new_app":
     st.button("Back to all apps", on_click=go, args=("home",))

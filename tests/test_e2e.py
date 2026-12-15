@@ -438,8 +438,8 @@ def test_microsoft_button_shows_next_to_backup_login():
 
 
 def test_team_page_adds_and_removes_emails_on_production():
-    at = button(start(microsoft=True), "Team").click().run()
-    assert "Nobody is on the team yet" in page_text(at)
+    at = button(start(microsoft=True), key="nav-profile").click().run()
+    before = json.loads(repo_file("team.json", PROD))["emails"] if gh("GET", f"/contents/team.json?ref={PROD}").ok else []
     field(at, "Email address").input("not-an-email")
     at = button(at, "Add to team").click().run()
     assert "doesn't look like an email" in page_text(at)
@@ -448,8 +448,8 @@ def test_team_page_adds_and_removes_emails_on_production():
     at = button(at, "Add to team").click().run()
     no_exceptions(at)
     assert "Added asha@vigyanshaala.org" in page_text(at)
-    assert json.loads(repo_file("team.json", PROD)) == {"emails": ["asha@vigyanshaala.org"]}
+    assert json.loads(repo_file("team.json", PROD))["emails"] == sorted(before + ["asha@vigyanshaala.org"])
 
     at = button(at, key="rm-asha@vigyanshaala.org").click().run()
     assert "Removed asha@vigyanshaala.org" in page_text(at)
-    assert json.loads(repo_file("team.json", PROD)) == {"emails": []}
+    assert json.loads(repo_file("team.json", PROD))["emails"] == sorted(before)
