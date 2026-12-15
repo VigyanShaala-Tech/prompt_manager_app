@@ -1,2 +1,2 @@
-streamlit>=1.32
+streamlit[auth]>=1.42
 requests>=2.31
