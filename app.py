@@ -531,30 +531,42 @@ def developer_box(app, path=None):
         else:
             st.info("No app address yet, so the app isn't told when prompts change. "
                     "Add its addresses under **App addresses and Re-sync** on the app's page.")
-        repo_name = REPO.split("/")[-1]
-        st.markdown(f"""
-**Step 1. Get a read-only GitHub token** (2 minutes, once per app)
-
-1. Open [github.com/settings/personal-access-tokens/new](https://github.com/settings/personal-access-tokens/new).
-2. **Resource owner:** `{REPO.split("/")[0]}`. **Expiration:** 1 year.
-3. **Repository access:** Only select repositories → `{repo_name}`.
-4. **Permissions → Repository permissions → Contents:** Read-only.
-5. Click **Generate token** and copy it (GitHub shows it only once). If your organization asks for approval, an owner approves it under the organization's settings.
-
-**Step 2. Add these settings to the app's hosting** (for example Elestio → your app → Environment variables)
-""")
-        st.code(f"GITHUB_TOKEN=<the token from step 1>\n"
-                f"PROMPTS_REPO={REPO}\n"
-                f"PROMPTS_BRANCH={STAGE}      # on the staging copy of the app; use {PROD} on the live app\n"
-                "PROMPTS_REFRESH_SECRET=<ask the Prompt Manager admin: same value as on its server>", language="bash")
+        owner, repo_name = REPO.split("/")
         target = path or f"{app}/<group>/<prompt>.md"
         st.markdown(f"""
-**Step 3. Read the prompt in the app's code:** the file `{target}` on that branch. For a Next.js app, copy
-`lib/prompts.ts` and `app/api/prompts/refresh/route.ts` from the cover letter app: they load the prompts and
-add the reload address (`POST /api/prompts/refresh`) that this Prompt Manager calls.
+**Step 1. Make a read-only GitHub token** (once per app, about 2 minutes)
 
-**Step 4. Connect it here:** put the app's staging and live web addresses under **App addresses and Re-sync**
-on the app's page. After that, Save reloads the staging app and Publish reloads the live app within seconds.
+1. Sign in to GitHub.
+2. Open [github.com/settings/personal-access-tokens/new](https://github.com/settings/personal-access-tokens/new).
+3. **Token name:** the app's name, e.g. `{app} prompts`.
+4. **Resource owner:** `{owner}`.
+5. **Expiration:** 1 year.
+6. **Repository access:** choose **Only select repositories**, then pick `{repo_name}`.
+7. **Permissions → Repository permissions → Contents:** choose **Read-only**.
+8. Click **Generate token**.
+9. Copy the token now (it starts with `github_pat_`). GitHub shows it only once.
+10. If GitHub says the token needs approval, ask a `{owner}` owner to approve it.
+
+**Step 2. Add 4 settings to the app's hosting** (Elestio: open the app → **Environment variables**)
+
+1. `GITHUB_TOKEN` = the token from step 1.
+2. `PROMPTS_REPO` = `{REPO}`
+3. `PROMPTS_BRANCH` = `{STAGE}` on the staging copy of the app, `{PROD}` on the live app.
+4. `PROMPTS_REFRESH_SECRET` = ask the Prompt Manager admin (the same value as on the Prompt Manager server).
+5. Save, then restart the app.
+
+**Step 3. Read the prompt in the app's code** (developer, once)
+
+1. The prompt is the file `{target}` in the `{REPO}` repo.
+2. Next.js app: copy these two files from the `{owner}/cover_letter_builder` repo:
+   `lib/prompts.ts` and `app/api/prompts/refresh/route.ts`.
+3. Where the app calls the AI, use `await getPrompt("<group>/<prompt>", "<prompt text as fallback>")`.
+
+**Step 4. Connect it here**
+
+1. On this app's page, open **App addresses and Re-sync**.
+2. Fill in the staging and live web addresses, e.g. `https://staging-{app}.vigyanshaala.com`.
+3. Click **Save addresses**, then **Re-sync staging** to check it works.
 """)
         st.caption("Only for Streamlit apps, which can't receive that call: use `get_prompt()` from "
                    "[prompt_client.py](https://github.com/VigyanShaala-Tech/prompt_manager_app/blob/main/prompt_client.py) "
