@@ -147,6 +147,19 @@ Lock the file so only our server user can read it:
 chmod 600 /opt/prompt-manager/.streamlit/secrets.toml
 ```
 
+#### Optional: Microsoft sign-in
+
+To let the team sign in with their VigyanShaala Microsoft accounts, ask your Microsoft admin to:
+
+1. Open **Azure portal → App registrations → New registration**.
+2. Name it `Prompt Manager`, choose **Accounts in this organizational directory only**, and set the redirect URI to **Web** `https://prompts.<our-domain>/oauth2callback`.
+3. From the **Overview** page, copy the **Application (client) ID** and the **Directory (tenant) ID**.
+4. Under **Certificates & secrets → New client secret**, create one and copy its **Value** (shown only once).
+
+Then add the `[auth]` and `[auth.microsoft]` sections from `.streamlit/secrets.toml.example` to the settings file.
+Sign in once with a backup login, open **Team**, and add each person's email. Only listed emails can sign in.
+The client secret expires (6 to 24 months): put a reminder in your calendar to make a new one.
+
 ### Step 7. Test run (by hand)
 
 Check that port 8506 is free first. This command should print **nothing**:

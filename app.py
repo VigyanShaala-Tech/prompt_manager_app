@@ -12,6 +12,7 @@ import html
 import json
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -54,6 +55,10 @@ h1, h2, h3 { color: #16233A; letter-spacing: -0.02em; }
 .pm-live { background: #E3F2E7; color: #1D5E30; }
 .pm-changed { background: #FFF1CC; color: #6E4B00; }
 .pm-new { background: #E4ECFA; color: #1F3A68; }
+.pm-avatar { flex: none; width: 3.5rem; height: 3.5rem; border-radius: 50%; background: #1F3A68; color: #fff;
+  display: inline-flex; align-items: center; justify-content: center; font-weight: 700; font-size: 1.25rem; }
+.pm-profile { display: flex; gap: 1rem; align-items: center; }
+.pm-section { font-weight: 700; color: #16233A; font-size: 1.1rem; margin: 1.5rem 0 .25rem; }
 .pm-env { background: #FFF1CC; color: #6E4B00; border: 1px solid #F2D27A; border-radius: 8px;
   padding: .5rem .9rem; font-weight: 700; margin-bottom: 1rem; }
 textarea { line-height: 1.6 !important; font-size: .975rem !important; }
@@ -71,7 +76,9 @@ try:
     ENVIRONMENT = st.secrets.get("ENVIRONMENT", "")  # e.g. "STAGING" on the test copy of this website
     # Signs the "reload your prompts" call to each app. Same value in every app's PROMPTS_REFRESH_SECRET.
     REFRESH_SECRET = st.secrets.get("PROMPTS_REFRESH_SECRET", "")
-    USERS = st.secrets.get("users", {})
+    USERS = st.secrets.get("users", {})  # backup username/password logins
+    # Microsoft sign-in is on when [auth] and [auth.microsoft] are in secrets.toml (see secrets.toml.example).
+    MICROSOFT = "microsoft" in st.secrets.get("auth", {})
 except Exception:
     st.error("Missing settings. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and fill it in.")
     st.stop()
@@ -95,6 +102,12 @@ def login_page():
         st.image(MARK, width=56)
         st.markdown("## Prompt Manager")
         st.caption("Edit the prompts behind VigyanShaala's AI apps.")
+        if MICROSOFT:
+            st.button("Sign in with Microsoft", type="primary", use_container_width=True,
+                      on_click=st.login, args=("microsoft",))
+            if not USERS:
+                return
+            st.caption("Or use a backup login:")
         if not USERS:
             st.error("No logins set up yet. Run `python auth.py` and add the result to secrets.toml.")
             return
@@ -122,12 +135,6 @@ def login_page():
         failed_logins()[key] = record
         st.error("Wrong username or password.")
 
-
-if st.session_state.get("user") not in USERS:
-    login_page()
-    st.stop()
-
-ME = USERS[st.session_state["user"]]
 
 # ---------- GitHub ----------
 session = requests.Session()
@@ -169,14 +176,20 @@ def ensure_staging_branch(stage, prod):
     gh("POST", "/git/refs", json={"ref": f"refs/heads/{stage}", "sha": sha})
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def prompt_files(branch):
+def _prompt_files(branch):
     """{path: blob sha} for every prompt on a branch. Same sha on two branches = same text."""
     tree = gh("GET", f"/git/trees/{branch}", params={"recursive": 1})["tree"]
     return {
         t["path"]: t["sha"] for t in tree
         if t["type"] == "blob" and t["path"].count("/") in (1, 2) and t["path"].endswith(PROMPT_EXT)
     }
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def both_branches(stage, prod):
+    """Staging and production prompt lists, fetched at the same time."""
+    with ThreadPoolExecutor(2) as pool:
+        return tuple(pool.map(_prompt_files, (stage, prod)))
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -197,9 +210,19 @@ def read(path, ref=None):
     return base64.b64decode(d["content"]).decode("utf-8"), d["sha"]
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def history(path):
+def _history(path):
     return gh("GET", "/commits", params={"path": path, "sha": STAGE, "per_page": 30})
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def histories(paths):
+    """{path: commits} for many paths, fetched at the same time: 8 prompts take ~0.5 s instead of ~4 s."""
+    with ThreadPoolExecutor(8) as pool:
+        return dict(zip(paths, pool.map(_history, paths)))
+
+
+def history(path):
+    return histories((path,))[path]
 
 
 def write(path, text, message, sha=None, branch=None):
@@ -207,7 +230,7 @@ def write(path, text, message, sha=None, branch=None):
         "message": message,
         "content": base64.b64encode(text.encode("utf-8")).decode(),
         "branch": branch or STAGE,
-        "author": {"name": ME["name"], "email": ME.get("email") or f"{st.session_state['user']}@prompt-manager.local"},
+        "author": {"name": ME["name"], "email": ME.get("email") or f"{ME['id']}@prompt-manager.local"},
     }
     if sha:
         body["sha"] = sha  # GitHub rejects the save (409) if the file changed since we read it
@@ -215,6 +238,47 @@ def write(path, text, message, sha=None, branch=None):
         gh("PUT", f"/contents/{path}", json=body)
     finally:
         st.cache_data.clear()
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def team():
+    """team.json on production: the emails allowed to sign in with Microsoft. ([], None) until someone is added."""
+    try:
+        text, sha = read("team.json", PROD)
+        return [e.lower() for e in json.loads(text).get("emails", [])], sha
+    except GitHubError as e:
+        if e.status == 404:
+            return [], None
+        raise
+
+
+def microsoft_email():
+    return (st.user.get("email") or st.user.get("preferred_username") or "").strip().lower()
+
+
+def signed_in():
+    """{"id", "name", "email"} of whoever is signed in, or None."""
+    key = st.session_state.get("user")
+    if key in USERS:
+        return {"id": key, **USERS[key]}
+    if MICROSOFT and st.user.get("is_logged_in") and microsoft_email() in team()[0]:
+        email = microsoft_email()
+        return {"id": email, "name": st.user.get("name") or email, "email": email}
+    return None
+
+
+ME = signed_in()
+if not ME:
+    if MICROSOFT and st.user.get("is_logged_in"):  # a real Microsoft account, but not on the team list
+        _, mid, _ = st.columns([1, 1.1, 1])
+        with mid:
+            st.markdown("## Not on the team yet")
+            st.write(f"You're signed in as **{microsoft_email() or 'an account with no email'}**, but that email "
+                     "isn't on the Prompt Manager team. Ask a team member to add it on the **Team** page.")
+            st.button("Sign out", on_click=st.logout)
+    else:
+        login_page()
+    st.stop()
 
 
 # ---------- Helpers ----------
@@ -272,8 +336,7 @@ def ago(iso):
     return "just now"
 
 
-def changed_line(path):
-    commits = history(path)
+def changed_line(commits):
     if not commits:
         return "No changes yet"
     c = commits[0]["commit"]["author"]
@@ -288,6 +351,54 @@ def title(text, lead=None):
     st.markdown(f'<div class="pm-title">{esc(text)}</div>', unsafe_allow_html=True)
     if lead:
         st.markdown(f'<div class="pm-lead">{lead}</div>', unsafe_allow_html=True)
+
+
+EMAIL = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+
+
+def save_team(emails, sha, message):
+    try:
+        write("team.json", json.dumps({"emails": sorted(emails)}, indent=2) + "\n", message, sha, branch=PROD)
+        return True
+    except GitHubError as e:
+        flash("error", f"Couldn't save the team list. Reload and try again. ({e})")
+        return False
+
+
+def add_member(emails, sha):
+    email = st.session_state.get("new-member", "").strip().lower()
+    if not EMAIL.fullmatch(email):
+        flash("error", "That doesn't look like an email address.")
+    elif email in emails:
+        flash("info", f"{email} is already on the team.")
+    elif save_team(emails + [email], sha, f"Add {email} to the Prompt Manager team"):
+        st.session_state["new-member"] = ""
+        flash("success", f"Added {email}. They can now sign in with Microsoft.")
+
+
+def remove_member(emails, sha, email):
+    if save_team([e for e in emails if e != email], sha, f"Remove {email} from the Prompt Manager team"):
+        flash("success", f"Removed {email}. They can't sign in any more.")
+
+
+def sign_out():
+    microsoft = MICROSOFT and st.user.get("is_logged_in")
+    st.session_state.clear()
+    if microsoft:
+        st.logout()
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def my_changes(email):
+    """Your last 10 saves and publishes, newest first."""
+    commits = []
+    for branch in (STAGE, PROD):
+        commits += gh("GET", "/commits", params={"author": email, "sha": branch, "per_page": 10})
+    seen, out = set(), []
+    for c in sorted(commits, key=lambda c: c["commit"]["author"]["date"], reverse=True):
+        if c["sha"] not in seen:
+            seen.add(c["sha"]); out.append(c)
+    return out[:10]
 
 
 def go(view, app=None, prompt=None):
@@ -307,7 +418,9 @@ def save_prompt(path, sha, text_key, msg_key):
         flash("success", "Saved to staging. " + notify(path.split("/")[0], "staging")
               + " Test it there, then publish it from the Publish tab.")
     except GitHubError as e:
-        if e.status in (409, 422):
+        if e.status in (409, 422) and read(path)[0] == text:  # e.g. Save clicked twice: the first click saved it
+            flash("success", "Saved to staging. Test it there, then publish it from the Publish tab.")
+        elif e.status in (409, 422):
             st.session_state["lost_draft"] = text
             flash("error", "Someone else saved this prompt while you were editing, so your change wasn't saved. "
                            "Their version is shown now; your text is kept below so you can re-apply it.")
@@ -340,7 +453,7 @@ def publish_app(app, paths):
         base_tree = gh("GET", f"/git/commits/{head}")["tree"]["sha"]
         tree = gh("POST", "/git/trees", json={"base_tree": base_tree, "tree": [
             {"path": p, "mode": "100644", "type": "blob", "sha": stage_files[p]} for p in paths]})["sha"]
-        who = {"name": ME["name"], "email": ME.get("email") or f"{st.session_state['user']}@prompt-manager.local"}
+        who = {"name": ME["name"], "email": ME.get("email") or f"{ME['id']}@prompt-manager.local"}
         commit = gh("POST", "/git/commits", json={
             "message": f"Publish {len(paths)} prompt{'s' if len(paths) != 1 else ''} of {nice(app)} to production",
             "tree": tree, "parents": [head], "author": who})["sha"]
@@ -409,28 +522,62 @@ def check_name(label, name, max_len=40):
 
 
 def developer_box(app, path=None):
+    cfg = app_config(app)[0]
+    linked = [env for env, key in (("staging", "stagingUrl"), ("live", "productionUrl")) if cfg.get(key)]
     with st.expander("For developers: connect this to the AI app"):
-        st.markdown("1. Give each deploy of the app these settings. `PROMPTS_BRANCH` picks the version it reads:")
-        st.code(f"GITHUB_TOKEN=<read-only token for {REPO}>\nPROMPTS_REPO={REPO}\n"
-                f"PROMPTS_BRANCH={STAGE}   # staging copy of the app: sees saved, unpublished changes\n"
-                f"PROMPTS_BRANCH={PROD}      # production app: sees only published prompts\n"
-                "PROMPTS_REFRESH_SECRET=<same value as in the Prompt Manager>", language="bash")
+        if linked:
+            st.success(f"Connected: Save tells the staging app to reload, Publish tells the live app. "
+                       f"Changes show up within seconds ({' and '.join(linked)} address set).")
+        else:
+            st.info("No app address yet, so the app isn't told when prompts change. "
+                    "Add its addresses under **App addresses and Re-sync** on the app's page.")
+        owner, repo_name = REPO.split("/")
         target = path or f"{app}/<group>/<prompt>.md"
-        st.markdown(f"2. Load the prompt where you call the AI: the file `{target}` on that branch.")
-        st.markdown("3. **Web apps** (Next.js, FastAPI, Flask): keep prompts in memory and add "
-                    "`POST /api/prompts/refresh`, which re-downloads them. Accept the call only if "
-                    "`X-Prompts-Signature` equals `sha256=` + HMAC-SHA256(secret, `<X-Prompts-Timestamp>.<body>`) "
-                    "and the timestamp is under 5 minutes old (`prompt_client.verify_refresh()` does this in Python). "
-                    "Then set the app's addresses on its page here.")
-        st.markdown("4. **Streamlit apps** can't receive that call: copy `prompt_client.py` from the "
-                    "[prompt_manager_app](https://github.com/VigyanShaala-Tech/prompt_manager_app) repo and use "
-                    f'`get_prompt("{target}")`. It checks for changes every 5 minutes.')
+        st.markdown(f"""
+**Step 1. Make a read-only GitHub token** (once per app, about 2 minutes)
+
+1. Sign in to GitHub.
+2. Open [github.com/settings/personal-access-tokens/new](https://github.com/settings/personal-access-tokens/new).
+3. **Token name:** the app's name, e.g. `{app} prompts`.
+4. **Resource owner:** `{owner}`.
+5. **Expiration:** 1 year.
+6. **Repository access:** choose **Only select repositories**, then pick `{repo_name}`.
+7. **Permissions → Repository permissions → Contents:** choose **Read-only**.
+8. Click **Generate token**.
+9. Copy the token now (it starts with `github_pat_`). GitHub shows it only once.
+10. If GitHub says the token needs approval, ask a `{owner}` owner to approve it.
+
+**Step 2. Add 4 settings to the app's hosting** (Elestio: open the app → **Environment variables**)
+
+1. `GITHUB_TOKEN` = the token from step 1.
+2. `PROMPTS_REPO` = `{REPO}`
+3. `PROMPTS_BRANCH` = `{STAGE}` on the staging copy of the app, `{PROD}` on the live app.
+4. `PROMPTS_REFRESH_SECRET` = ask the Prompt Manager admin (the same value as on the Prompt Manager server).
+5. Save, then restart the app.
+
+**Step 3. Read the prompt in the app's code** (developer, once)
+
+1. The prompt is the file `{target}` in the `{REPO}` repo.
+2. Next.js app: copy these two files from the `{owner}/cover_letter_builder` repo:
+   `lib/prompts.ts` and `app/api/prompts/refresh/route.ts`.
+3. Where the app calls the AI, use `await getPrompt("<group>/<prompt>", "<prompt text as fallback>")`.
+
+**Step 4. Connect it here**
+
+1. On this app's page, open **App addresses and Re-sync**.
+2. Fill in the staging and live web addresses, e.g. `https://staging-{app}.vigyanshaala.com`.
+3. Click **Save addresses**, then **Re-sync staging** to check it works.
+""")
+        st.caption("Only for Streamlit apps, which can't receive that call: use `get_prompt()` from "
+                   "[prompt_client.py](https://github.com/VigyanShaala-Tech/prompt_manager_app/blob/main/prompt_client.py) "
+                   "instead. It checks GitHub for changes every 5 minutes.")
 
 
 # ---------- Load data ----------
 try:
-    ensure_staging_branch(STAGE, PROD)
-    stage_files, prod_files = prompt_files(STAGE), prompt_files(PROD)
+    with st.spinner("Loading prompts from GitHub…"):
+        ensure_staging_branch(STAGE, PROD)
+        stage_files, prod_files = both_branches(STAGE, PROD)
     prompts = sorted(stage_files)
 except GitHubError as e:
     if e.status == 409:
@@ -468,10 +615,8 @@ with st.sidebar:
     waiting = sum(status(p) != "live" for p in prompts)
     st.caption(f"{waiting} change{'s' if waiting != 1 else ''} waiting to publish" if waiting
                else "Everything is published")
-    st.caption(f"Signed in as **{ME['name']}**")
-    if st.button("Sign out", use_container_width=True):
-        st.session_state.clear()
-        st.rerun()
+    st.button(f"{ME['name']} · Profile", key="nav-profile", on_click=go, args=("profile",), icon=":material/person:",
+              use_container_width=True, type="primary" if view == "profile" else "secondary")
 
 # ---------- Main ----------
 if "flash" in st.session_state:
@@ -494,6 +639,8 @@ if view == "home":
             "<b>Publish</b> when it's ready: the live app starts using it. Every version is kept.",
         ], 1):
             st.markdown(f'<div class="pm-step"><b class="n">{n}</b><span>{step}</span></div>', unsafe_allow_html=True)
+    with st.spinner("Loading…"):
+        hist = histories(tuple(apps))
     for a, paths in apps.items():
         with st.container(border=True):
             info, btn = st.columns([5, 1])
@@ -502,7 +649,7 @@ if view == "home":
             flag = (f' · <span class="pm-badge pm-changed">{pending} not published</span>' if pending
                     else ' · <span class="pm-badge pm-live">All live</span>')
             info.markdown(f'<div class="pm-row-title">{esc(nice(a))}</div>'
-                          f'<div class="pm-meta">{count}{flag} · {changed_line(a)}</div>', unsafe_allow_html=True)
+                          f'<div class="pm-meta">{count}{flag} · {changed_line(hist[a])}</div>', unsafe_allow_html=True)
             btn.button("Open", key=f"open-{a}", on_click=go, args=("app", a), use_container_width=True)
 
 elif view == "app":
@@ -522,6 +669,8 @@ elif view == "app":
                       on_click=publish_app, args=(cur_app, waiting),
                       help="Copies every unpublished prompt of this app to production in one step.")
 
+    with st.spinner("Loading…"):
+        hist = histories(tuple(apps[cur_app]))
     groups = {}
     for p in apps[cur_app]:
         groups.setdefault(group_of(p), []).append(p)
@@ -532,7 +681,7 @@ elif view == "app":
             with st.container(border=True):
                 info, btn = st.columns([5, 1])
                 info.markdown(f'<div class="pm-row-title">{esc(nice(p).rsplit(" / ", 1)[-1])}</div>'
-                              f'<div class="pm-meta">{badge(p)} · {changed_line(p)}</div>', unsafe_allow_html=True)
+                              f'<div class="pm-meta">{badge(p)} · {changed_line(hist[p])}</div>', unsafe_allow_html=True)
                 btn.button("Open", key=f"open-{p}", on_click=go, args=("prompt", cur_app, p), use_container_width=True)
 
     cfg, cfg_sha = app_config(cur_app)
@@ -555,10 +704,11 @@ elif view == "app":
 elif view == "prompt":
     app_name = cur_prompt.split("/")[0]
     st.button(f"Back to {nice(app_name)}", on_click=go, args=("app", app_name))
-    current, sha = read(cur_prompt)
-    commits = history(cur_prompt)
+    with st.spinner("Loading prompt…"):
+        current, sha = read(cur_prompt)
+        commits = history(cur_prompt)
     state = status(cur_prompt)
-    title(nice(cur_prompt), f"{esc(nice(app_name))} · {badge(cur_prompt)} · {changed_line(cur_prompt)}")
+    title(nice(cur_prompt), f"{esc(nice(app_name))} · {badge(cur_prompt)} · {changed_line(commits)}")
 
     edit_tab, publish_tab, history_tab = st.tabs([
         "Edit (staging)",
@@ -634,6 +784,50 @@ elif view == "prompt":
                       args=(cur_prompt, old, f"Restore {nice(cur_prompt)} to version from {label(pick)[:16]}", sha))
 
     developer_box(app_name, cur_prompt)
+
+elif view == "profile":
+    initials = "".join(w[0] for w in ME["name"].split()[:2]).upper() or "?"
+    method = "Microsoft account" if ME["id"] not in USERS else "Backup login"
+    with st.container(border=True):
+        card, out = st.columns([5, 1])
+        card.markdown(f'<div class="pm-profile"><span class="pm-avatar">{esc(initials)}</span><div>'
+                      f'<div class="pm-title" style="margin:0">{esc(ME["name"])}</div>'
+                      f'<div class="pm-meta">{esc(ME.get("email") or ME["id"])} · Signed in with {method}</div>'
+                      f'</div></div>', unsafe_allow_html=True)
+        out.write("")
+        out.button("Sign out", on_click=sign_out, use_container_width=True)
+
+    if ME.get("email"):
+        st.markdown('<div class="pm-section">Your recent changes</div>', unsafe_allow_html=True)
+        with st.spinner("Loading…"):
+            mine = my_changes(ME["email"])
+        if not mine:
+            st.caption("Nothing yet. Your saves and publishes will show here.")
+        for c in mine:
+            st.markdown(f'<div class="pm-meta">{ago(c["commit"]["author"]["date"])} · '
+                        f'{esc(c["commit"]["message"].splitlines()[0])}</div>', unsafe_allow_html=True)
+
+    if MICROSOFT:
+        st.markdown('<div class="pm-section">Team</div>', unsafe_allow_html=True)
+        st.caption("People on this list can sign in with their VigyanShaala Microsoft account. "
+                   "Anyone on the team can add or remove people.")
+        emails, team_sha = team()
+        with st.form("add-member", border=False):
+            field_col, add_col = st.columns([4, 1], vertical_alignment="bottom")
+            field_col.text_input("Email address", key="new-member", placeholder="name@vigyanshaala.com")
+            add_col.form_submit_button("Add to team", type="primary", on_click=add_member, args=(emails, team_sha),
+                                       use_container_width=True)
+        if not emails:
+            st.info("Nobody is on the team yet. Add the first email above.")
+        for email in emails:
+            with st.container(border=True):
+                who, btn = st.columns([5, 1], vertical_alignment="center")
+                me = email == (ME.get("email") or "").lower()
+                who.markdown(f'<div class="pm-row-title">{esc(email)}</div>'
+                             + ('<div class="pm-meta">You</div>' if me else ""), unsafe_allow_html=True)
+                if not me:  # can't lock yourself out
+                    btn.button("Remove", key=f"rm-{email}", on_click=remove_member, args=(emails, team_sha, email),
+                               use_container_width=True)
 
 elif view == "new_app":
     st.button("Back to all apps", on_click=go, args=("home",))

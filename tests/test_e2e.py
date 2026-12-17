@@ -115,12 +115,16 @@ def throwaway_branches():
 
 
 # ---------- App helpers ----------
-def start(logged_in=True):
+def start(logged_in=True, microsoft=False):
     at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=60)
     at.secrets["GITHUB_TOKEN"], at.secrets["GITHUB_REPO"] = TOKEN, REPO
     at.secrets["PRODUCTION_BRANCH"], at.secrets["STAGING_BRANCH"] = PROD, STAGE
     at.secrets["PROMPTS_REFRESH_SECRET"] = SECRET
     at.secrets["users"] = USERS
+    if microsoft:  # fake Microsoft settings: enough to show the button and the Team page
+        at.secrets["auth"] = {"redirect_uri": "http://localhost:8510/oauth2callback", "cookie_secret": "x" * 32,
+                              "microsoft": {"client_id": "id", "client_secret": "s", "server_metadata_url":
+                                            "https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration"}}
     if logged_in:
         at.session_state["user"] = "tester"
     return at.run()
@@ -316,7 +320,7 @@ def test_saved_edit_stays_in_staging_until_published():
     new_text = "You are a career coach for students.\nReply in English or हिन्दी.\nKeep it under 150 words."
     field(at, "Prompt text", "text_area").input(new_text)
     field(at, "What did you change, and why?").input("Add language rule")
-    at = button(at, "Save changes").click().run()
+    at = button(at.run(), "Save changes").click().run()  # typing reruns the page, which enables Save
     no_exceptions(at)
 
     assert "Saved to staging" in page_text(at)
@@ -365,8 +369,9 @@ def test_discard_staging_changes_goes_back_to_production():
 # ---------- 5. Conflicts and restore ----------
 def test_save_is_blocked_if_someone_else_saved_first():
     at = open_prompt(COACH)
-    put_file(COACH, "Changed by someone else.\n")                 # another person saves in the meantime
     field(at, "Prompt text", "text_area").input("My edit that would overwrite theirs")
+    at = at.run()                                                 # typing reruns the page, which enables Save
+    put_file(COACH, "Changed by someone else.\n")                 # another person saves in the meantime
     at = button(at, "Save changes").click().run()
 
     assert "Someone else saved this prompt" in page_text(at)
@@ -423,3 +428,46 @@ def test_ai_app_keeps_working_when_github_is_down(monkeypatch):
 
     monkeypatch.setattr(prompt_client.requests, "get", down)
     assert prompt_client.get_prompt(INTERVIEW, branch=STAGE) == good
+
+
+def test_microsoft_button_shows_next_to_backup_login():
+    at = start(logged_in=False, microsoft=True)
+    no_exceptions(at)
+    assert button(at, "Sign in with Microsoft")
+    assert field(at, "Username")  # backup login still there
+
+
+def test_team_page_adds_and_removes_emails_on_production():
+    at = button(start(microsoft=True), key="nav-profile").click().run()
+    before = json.loads(repo_file("team.json", PROD))["emails"] if gh("GET", f"/contents/team.json?ref={PROD}").ok else []
+    field(at, "Email address").input("not-an-email")
+    at = button(at, "Add to team").click().run()
+    assert "doesn't look like an email" in page_text(at)
+
+    field(at, "Email address").input("Asha@VigyanShaala.org ")
+    at = button(at, "Add to team").click().run()
+    no_exceptions(at)
+    assert "Added asha@vigyanshaala.org" in page_text(at)
+    assert json.loads(repo_file("team.json", PROD))["emails"] == sorted(before + ["asha@vigyanshaala.org"])
+
+    at = button(at, key="rm-asha@vigyanshaala.org").click().run()
+    assert "Removed asha@vigyanshaala.org" in page_text(at)
+    assert json.loads(repo_file("team.json", PROD))["emails"] == sorted(before)
+
+
+def test_two_saves_in_a_row_both_work():
+    at = open_prompt(COACH)
+    for i in range(2):
+        field(at, "Prompt text", "text_area").input(f"Second-save check {i}")
+        at = button(at.run(), "Save changes").click().run()
+        assert "Saved to staging" in page_text(at), page_text(at)[-400:]
+        assert repo_file(COACH) == f"Second-save check {i}"
+
+
+def test_double_click_on_save_is_not_a_conflict():
+    at = open_prompt(COACH)
+    field(at, "Prompt text", "text_area").input("Double click text")
+    at = at.run()
+    put_file(COACH, "Double click text")                 # the first click already saved this exact text
+    at = button(at, "Save changes").click().run()        # the second click still carries the old version id
+    assert "Saved to staging" in page_text(at) and "Someone else saved" not in page_text(at)
